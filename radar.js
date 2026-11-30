@@ -110,7 +110,7 @@ function listingsView(){
  return '<form class="listing-filters" data-action="listings"><input type="search" name="q" aria-label="Поиск по названию" placeholder="Поиск по названию" maxlength="120" value="'+escape(listingFilters.q)+'">'+selects+
    '<button class="primary">Найти</button><button type="button" data-click="reset-listings">Сбросить</button></form><div id="listing-results" aria-live="polite"></div>';
 }
-const listingStatuses={...statuses,skip:'Не прошло фильтры'};
+const listingStatuses={...statuses,skip:'Не прошло фильтры',incomplete:'Данных для проверки не хватило'};
 function listingCard(item){
  const fallback=item.card.split('\n')[0];
  const prefix=item.name+' · ';
@@ -118,7 +118,7 @@ function listingCard(item){
  const platform=data.platforms[item.platform]?.[0]||new URL(item.url).hostname;
  const stamp=item.checked?new Date(item.checked*1000).toLocaleString('ru-RU'):'';
  return '<article class="offer"><div class="row"><small>'+escape(platform)+' · '+escape(item.name)+'</small><span class="badge '+item.state+'">'+(listingStatuses[item.state]||'Проверено')+'</span></div>'+
-   '<div class="offer-heading"><h2>'+escape(title)+'</h2><b>'+(item.price?money(item.price):'Цена неизвестна')+'</b></div>'+
+   '<div class="offer-heading"><h2>'+escape(title)+'</h2><b>'+(item.price?money(item.price):'Цена не прочитана')+'</b></div>'+
    (stamp?'<small>Проверено '+escape(stamp)+'</small>':'')+'<div class="offer-actions">'+
    '<a href="'+escape(item.url)+'" target="_blank" rel="noopener noreferrer">Открыть на площадке ↗</a></div>'+
    '<details><summary>Описание продавца</summary><pre>'+escape(item.description||'Описание появится после успешной проверки карточки.')+'</pre></details>'+

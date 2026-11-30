@@ -49,7 +49,7 @@ class RadarFiltersTest(unittest.TestCase):
         with patch.object(radar,'fetch',fake),patch.object(radar.time,'sleep'):
             status=radar.scan(self.db,row,'',{})
         self.assertIn('без координат 1',status)
-        self.assertEqual(self.db.execute('select state from item order by url').fetchall(),[('ok',),('skip',),('skip',),('skip',)])
+        self.assertEqual(self.db.execute('select state from item order by url').fetchall(),[('ok',),('skip',),('incomplete',),('skip',)])
 
     def test_price_drop_revisits_previously_rejected_listing(self):
         feed='https://www.avito.ru/rossiya/avtomobili'
@@ -157,6 +157,19 @@ class RadarFiltersTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'HTTP 439. Пауза'):
                 radar.scan(self.db,row_b,'',{},cooldowns=cooldowns)
             self.assertEqual(mocked_fetch.call_count,2)
+
+    def test_drom_price_and_city_from_public_markup(self):
+        page=radar.Page('https://auto.drom.ru/moscow/ford/focus/191538793.html')
+        page.feed('<h1>Ford Focus</h1><div data-ftid="bulletin-price"><style>p{margin:0}</style>500 000 ₽</div>'
+                  '<div data-ftid="city"><style>p{margin:0}</style><span>Город<!-- -->: </span><span>Москва</span></div>')
+        self.assertEqual(radar.listing_price(page),500000)
+        self.assertIsNotNone(radar.listing_city_point(page))
+
+    def test_price_falls_back_to_structured_offer(self):
+        page=radar.Page()
+        page.feed('<meta itemprop="price" content="По запросу"><script type="application/ld+json">'
+                  '{"@type":"Car","offers":{"@type":"Offer","price":610000,"priceCurrency":"RUB"}}</script>')
+        self.assertEqual(radar.listing_price(page),610000)
 
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):

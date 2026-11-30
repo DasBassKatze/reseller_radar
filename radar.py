@@ -6,7 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
-from filters import PLATFORMS, distance, listing_point, select_car, searches, vehicle_title
+from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_point, select_car, searches, vehicle_title
 import json
 import logging
 import logging.handlers
@@ -106,8 +106,10 @@ class Page(HTMLParser):
             key = prop.lower()
         if prop == "description" or any(x in marker for x in ["item-view/item-description", "bulletin-description", "cardescription__text", "cardescriptionhtml"]):
             key = "description"
-        if prop == "price" or "item-view/item-price" in marker:
+        if prop == "price" or marker in ("bulletin-price","item-view/item-price","item-view/item-price-value","cardprice__price"):
             key = "price"
+        if prop == "addressLocality" or (self.domain == "drom.ru" and marker == "city"):
+            key = "city"
         if self.domain == "farpost.ru":
             if a.get("data-field") in ("text", "hasDocuments"):
                 key = "description" if a["data-field"] == "text" else "documents"
@@ -127,7 +129,9 @@ class Page(HTMLParser):
                 break
 
     def handle_data(self, data):
-        for _, key in reversed(self.stack):
+        for tag, key in reversed(self.stack):
+            if tag in ("style", "script", "template") and not key:
+                break
             if key:
                 if key == "youla_script":
                     self.read_youla(data)
@@ -217,7 +221,9 @@ def fetch(url):
             raw=response.read(6000001)
             if len(raw)>6000000:
                 raise ValueError("Слишком большая страница")
-            charset = response.headers.get_content_charset() or ("windows-1251" if domain == "farpost.ru" else "utf-8")
+            encoding = re.search(rb'<meta\s+charset=[\"\']?([a-z0-9_-]+)', raw[:8192], re.I)
+            declared = encoding[1].decode('ascii') if encoding else None
+            charset = response.headers.get_content_charset() or declared or ("windows-1251" if domain == "farpost.ru" else "utf-8")
             parser=Page(url)
             parser.feed(raw.decode(charset,"replace"))
             return parser
@@ -240,10 +246,17 @@ def links(page, url):
 
 
 def listing_price(page):
-    price = page.meta.get("product:price:amount") or page.meta.get("price") or page.field("price")
-    match = re.fullmatch(r"([\d\s\xa0]+)(?:[.,]\d{1,2})?\s*(?:₽|руб\.?)?", price.strip())
-    digits = "".join(match[1].split()) if match else ""
-    return int(digits) if 0 < len(digits) <= 12 else 0
+    offers = [item.get("price") for item in listing_entities(page)
+              if item.get("@type") in ("Offer", "https://schema.org/Offer")
+              and item.get("priceCurrency", "RUB") in ("RUB", "RUR")]
+    for value in (page.meta.get("product:price:amount"), page.meta.get("price"), page.field("price"), *offers):
+        if not isinstance(value, (str, int, float)):
+            continue
+        match = re.fullmatch(r"([0-9\s]+)(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|RUB)?", str(value).strip(), re.I)
+        digits = "".join(match[1].split()) if match else ""
+        if 0 < len(digits) <= 12 and int(digits):
+            return int(digits)
+    return 0
 
 
 def vehicle_vin(page):
@@ -251,19 +264,8 @@ def vehicle_vin(page):
     vins = [page.meta.get(name, "") for name in names]
     for name in names:
         vins.append(page.field(name))
-    for source in page.fields.get("jsonld", []):
-        try:
-            payload = json.loads(source)
-        except (ValueError, RecursionError):
-            continue
-        stack = [payload]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, list):
-                stack.extend(node)
-            elif isinstance(node, dict):
-                vins.extend(node.get(field, "") for field in ("vehicleIdentificationNumber", "vin"))
-                stack.extend(node.get(field) for field in ("@graph", "mainEntity", "itemOffered", "offers"))
+    for node in listing_entities(page):
+        vins.extend(node.get(field, "") for field in ("vehicleIdentificationNumber", "vin"))
     valid = {vin.strip().upper() for vin in vins if isinstance(vin, str)
              and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin.strip().upper()) and len(set(vin.strip().upper())) >= 5
              and vin.strip()[-4:].isdigit()}
@@ -277,13 +279,13 @@ def seller_description(page):
 def assess(page, subscription, db, vehicle, key):
     _, mode, name, _, cap, target, costs, minimum = subscription
     if page.unavailable:
-        return "skip", ""
+        return "skip", "Объявление снято или продано."
     title = page.field("title") or page.meta.get("og:title", "")
     if not title or re.search("captcha|капча|доступ ограничен|проверка браузера", title, re.I):
         raise ValueError("Карточка недоступна")
     price = listing_price(page)
     if cap and price > cap:
-        return "skip", ""
+        return "skip", f"Цена выше установленного лимита ({cap:,} ₽)."
     desc = seller_description(page)
     reasons = flags(title + ". " + page.field("documents") + ". " + (desc or page.meta.get("og:description", "")))
     if reasons:
@@ -300,7 +302,7 @@ def assess(page, subscription, db, vehicle, key):
     if target and price:
         margin = target - price - costs - parts_cost
         if mode == "перепродажа" and margin < minimum:
-            return "skip", ""
+            return "skip", f"Расчётная прибыль {margin:,} ₽ ниже заданного минимума ({minimum:,} ₽)."
         note += f"\nРасчёт по твоему ориентиру: {target:,} − {price:,} − {costs:,} − {parts_cost:,} = {margin:,} ₽"
         basis = price + costs + parts_cost
         roi = 100 * margin / basis
@@ -497,22 +499,34 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
         time.sleep(3)
         try:
             page=fetch(link)
-            title=vehicle_title(page)
-            car=select_car(title,rules)
-            km=None
-            state,card="skip",""
+            display_title = page.field("title") or page.meta.get("og:title", "")
+            if not display_title or re.search(r"captcha|капча|доступ ограничен|проверка браузера|access denied", display_title, re.I):
+                raise ValueError("Карточка недоступна")
+            car = select_car(vehicle_title(page), rules)
+            km = None
+            approximate = False
+            state, card = "skip", "Марка, модель или поколение не совпали с выбранными."
             if car is not None:
                 if vehicle[7]:
-                    loc=listing_point(page)
+                    loc = listing_point(page)
+                    if not loc:
+                        loc = listing_city_point(page)
+                        approximate = bool(loc)
                     if loc:
-                        km=distance(vehicle[5:7],loc)
+                        km = distance(vehicle[5:7], loc)
                     else:
-                        missing_geo+=1
-                if not vehicle[7] or (km is not None and km<=vehicle[7]):
-                    profile=(vehicle[0],*car) if rules else vehicle[:4]
-                    state,card=assess(page,row,db,profile,key)
+                        missing_geo += 1
+                if vehicle[7] and km is None:
+                    state, card = "incomplete", "Не удалось определить местоположение. Радиус не проверен."
+                elif vehicle[7] and km > vehicle[7]:
+                    basis = " по центру города" if approximate else ""
+                    card = f"Расстояние{basis} {km:.1f} км превышает радиус {vehicle[7]:g} км."
+                else:
+                    profile = (vehicle[0], *car) if rules else vehicle[:4]
+                    state, card = assess(page,row,db,profile,key)
                     if km is not None and card:
-                        card+=f"\nДо точки поиска: {km:.1f} км по прямой."
+                        basis = "примерно, по центру города" if approximate else "по прямой"
+                        card += f"\nДо точки поиска: {km:.1f} км ({basis})."
         except Exception as exc:
             scan_log.debug("Ошибка карточки id=%s domain=%s %s", sid, platform, failure_context(exc))
             if getattr(exc, "code", None) in (403, 429, 439):
@@ -521,7 +535,6 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
             if errors >= 4:
                 break
             continue
-        display_title = page.field("title") or page.meta.get("og:title", "")
         save_observation(db,sid,link,vehicle[8],state,card,listing_price(page),vehicle_vin(page),time.time(),
                          title=display_title[:300], description=seller_description(page)[:12000])
         count += 1

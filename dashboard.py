@@ -28,7 +28,8 @@ def listing_page(db, uid, query, site):
     db.create_function('fold_text', 1, str.casefold, deterministic=True)
     conditions = ['sub.uid=?']
     params = [uid]
-    for key, column in (('platform','listing_source(item.url)'), ('status','item.state'), ('sub','sub.id')):
+    status = "case when item.state='skip' and item.price=0 and item.card='' then 'incomplete' else item.state end"
+    for key, column in (('platform','listing_source(item.url)'), ('status',status), ('sub','sub.id')):
         selected = value(key)
         if selected:
             conditions.append(column+'=?')
@@ -41,7 +42,7 @@ def listing_page(db, uid, query, site):
     count = db.execute('select count(*)'+where, params).fetchone()[0]
     pages = max(1, (count+page_size-1)//page_size)
     page = max(1, min(int(value('page') or 1), pages))
-    records = db.execute("""select item.rowid as item_id,item.url,item.state,item.title,item.description,
+    records = db.execute(f"""select item.rowid as item_id,item.url,({status}) as state,item.title,item.description,
                                    item.price,item.card,item.checked,sub.name,listing_source(item.url) as platform"""
                          +where+' order by item.rowid desc limit ? offset ?',
                          (*params,page_size,(page-1)*page_size))

@@ -116,32 +116,64 @@ def distance(a,b):
     v=math.sin((lat2-lat1)/2)**2+math.cos(lat1)*math.cos(lat2)*math.sin((lon2-lon1)/2)**2
     return 12742*math.asin(math.sqrt(min(1,max(v,0))))
 
+def listing_entities(page):
+    for chunk in page.fields.get('jsonld', []):
+        try:
+            root = json.loads(chunk)
+        except (ValueError, RecursionError):
+            continue
+        stack = list(root) if isinstance(root, list) else [root]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                yield node
+                for field in ('@graph', 'mainEntity', 'offers', 'itemOffered', 'geo',
+                              'availableAtOrFrom', 'address', 'location', 'contentLocation'):
+                    child = node.get(field)
+                    if isinstance(child, list):
+                        stack.extend(child)
+                    elif isinstance(child, dict):
+                        stack.append(child)
+
+
 def listing_point(page):
     candidates=[(page.meta.get(a),page.meta.get(b)) for a,b in [('latitude','longitude'),('place:location:latitude','place:location:longitude')]]
-    for chunk in page.fields.get('jsonld',[]):
-        try:
-            root=json.loads(chunk)
-        except (ValueError,RecursionError):
-            continue
-        stack=root if isinstance(root,list) else [root]
-        while stack:
-            node=stack.pop()
-            if not isinstance(node,dict):
-                continue
-            if node.get('@type')=='GeoCoordinates' or ('latitude' in node and 'longitude' in node):
-                candidates.append((node.get('latitude'),node.get('longitude')))
-            for field in ('@graph','offers','itemOffered','geo','availableAtOrFrom','address','location','contentLocation'):
-                child=node.get(field)
-                if isinstance(child,dict):
-                    stack.append(child)
-                elif isinstance(child,list):
-                    stack.extend(child)
+    for node in listing_entities(page):
+        if 'latitude' in node and 'longitude' in node:
+            candidates.append((node['latitude'],node['longitude']))
     for pair in candidates:
         try:
             return point(*pair)
         except (TypeError,ValueError):
             continue
     return None
+
+def locality_key(value):
+    return value.casefold().replace('ё','е').strip()
+
+
+CITY_CENTERS = {}
+for label, coordinates in CITIES.items():
+    city, _, region = label.partition(' · ')
+    CITY_CENTERS.setdefault(locality_key(city), []).append((locality_key(region), coordinates))
+
+
+def listing_city_point(page):
+    localities = [(page.field('city'), ''), (page.meta.get('addresslocality',''), page.meta.get('addressregion',''))]
+    localities.extend((node.get('addressLocality'), node.get('addressRegion')) for node in listing_entities(page))
+    for city, region in localities:
+        if not isinstance(city, str) or not city.strip():
+            continue
+        city = re.sub(r'^город\s*:\s*|^г\.\s*', '', city, flags=re.I)
+        candidates = CITY_CENTERS.get(locality_key(city), [])
+        if len(candidates) == 1:
+            return candidates[0][1]
+        if isinstance(region, str) and region.strip():
+            exact = [point for name, point in candidates if name == locality_key(region)]
+            if len(exact) == 1:
+                return exact[0]
+    return None
+
 
 def searches(url, rules, platform):
     """A saved regional URL takes priority over generated platform feeds."""
@@ -170,6 +202,12 @@ def vehicle_title(page):
         val=page.meta.get(key)
         if val:
             parts.append(val)
+    for item in listing_entities(page):
+        if item.get('@type') in ('Car','Vehicle','Product'):
+            for key in ('name','model','vehicleModelDate','productionDate'):
+                val = item.get(key)
+                if isinstance(val, (str,int)):
+                    parts.append(str(val))
     if page.meta.get('model') and page.meta.get('vehiclegeneration'):
         parts.append(page.meta['model']+' '+page.meta['vehiclegeneration'])
     return ' '.join(parts)
