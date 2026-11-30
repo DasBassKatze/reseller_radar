@@ -195,6 +195,26 @@ class RadarFiltersTest(unittest.TestCase):
         self.assertEqual(radar.listing_price(page),1250000)
         self.assertEqual(radar.listing_photos(page),['https://s12.auto.drom.ru/photo/v2/a/gen1200.jpg'])
 
+    def test_challenge_page_is_not_an_empty_feed(self):
+        page=radar.Page()
+        page.feed('<title>Вы не робот?</title>')
+        with self.assertRaises(radar.MarketplaceChallenge):
+            radar.check_marketplace_page(page)
+
+    def test_queued_photo_recheck_can_read_a_card_absent_from_feed(self):
+        url='https://auto.drom.ru/'
+        link='https://auto.drom.ru/moscow/ford/focus/191538793.html'
+        photo='https://s12.auto.drom.ru/photo/v2/a/gen1200.jpg'
+        self.db.execute("insert into sub(id,uid,url) values(1,'1',?)",(url,))
+        self.db.execute("insert into item(sid,url,state,recheck) values(1,?,'ok',1)",(link,))
+        page=radar.Page(link)
+        page.feed(f'<h1>Ford Focus</h1><meta property="og:image" content="{photo}"><meta itemprop="price" content="500000">')
+        with patch.object(radar,'fetch',side_effect=[radar.Page(url),page]), patch.object(radar.time,'sleep'):
+            radar.scan(self.db,(1,'интерес','Ford',url,0,0,0,0),'',{})
+        photos,recheck=self.db.execute('select photos,recheck from item').fetchone()
+        self.assertEqual(json.loads(photos),[photo])
+        self.assertEqual(recheck,0)
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

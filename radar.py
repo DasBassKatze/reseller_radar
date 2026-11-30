@@ -132,6 +132,8 @@ class Page(HTMLParser):
                 self.meta["price"] = a["data-bulletin-price"]
         if tag == "script" and self.domain == "youla.ru":
             key = key or "youla_script"
+        if tag == "title":
+            key = "page_title"
         if tag == "h1":
             key = "title"
         if tag not in {"meta","link","img","input","br","hr","source","area","base","col","embed","param","track","wbr"}:
@@ -215,6 +217,16 @@ class MarketConnection(http.client.HTTPSConnection):
         raise last_error
 
 
+class MarketplaceChallenge(ValueError):
+    pass
+
+
+def check_marketplace_page(page):
+    title = page.field("page_title") + " " + page.field("title")
+    if re.search(r"вы не робот|captcha|капча|проверка браузера|access denied|доступ ограничен|site unavailable", title, re.I):
+        raise MarketplaceChallenge("Площадка показала страницу проверки доступа")
+
+
 def fetch(url):
     domain=site(url)
     started=time.monotonic()
@@ -243,6 +255,7 @@ def fetch(url):
             charset = response.headers.get_content_charset() or declared or ("windows-1251" if domain == "farpost.ru" else "utf-8")
             parser=Page(url)
             parser.feed(raw.decode(charset,"replace"))
+            check_marketplace_page(parser)
             return parser
         finally:
             conn.close()
@@ -443,7 +456,7 @@ def initialize(db):
         for field, definition in (("price","integer default 0"),("vin","text default ''"),
                                   ("checked","real default 0"),("price_notice","integer default 0"),
                                   ("title","text default ''"),("description","text default ''"),
-                                  ("photos","text default '[]'"),("year","integer")):
+                                  ("photos","text default '[]'"),("year","integer"),("recheck","integer default 0")):
             if field not in item_columns:
                 db.execute(f"alter table item add column {field} {definition}")
         db.executescript("""
@@ -499,7 +512,7 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now, *, t
                 notice = 0
             db.execute("""update item set state=?,card=?,price=?,vin=coalesce(nullif(?,''),vin),checked=?,
                           title=coalesce(nullif(?,''),title),description=coalesce(nullif(?,''),description),
-                          photos=coalesce(nullif(?,'[]'),photos),year=coalesce(?,year),
+                          photos=coalesce(nullif(?,'[]'),photos),year=coalesce(?,year),recheck=0,
                           price_notice=?,sent=?,retry=case when ? then 0 else retry end where rowid=?""",
                        (state,card,price or old_price,vin,now,title,description,photos_json,year,notice,sent,requeue,item_id))
         else:
@@ -548,14 +561,15 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
-                code = getattr(exc, "code", None)
-                if code not in (429, 439):
+                code = "challenge" if isinstance(exc, MarketplaceChallenge) else getattr(exc, "code", None)
+                if code not in (403, 429, 439, "challenge"):
                     statuses.append(f"{name} — {str(exc)[:160]}")
                     continue
-                retry_at = retry_time(exc.headers, time.time())
+                retry_at = retry_time(getattr(exc, "headers", None), time.time())
                 cooldowns[platform] = (retry_at, code)
         retry_label = datetime.fromtimestamp(retry_at, timezone.utc).strftime("%d.%m %H:%M UTC")
-        statuses.append(f"{name} — HTTP {code}. Пауза до {retry_label}")
+        reason = "страница проверки доступа" if code == "challenge" else f"HTTP {code}"
+        statuses.append(f"{name} — {reason}. Пауза до {retry_label}")
     summary = "\n".join(statuses)
     if not successful:
         raise ValueError(summary)
@@ -566,6 +580,8 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     sid = row[0]
     ranges = json.loads(vehicle[10]) if vehicle[10] is not None else None
     started=time.monotonic()
+    queued = [link for (link,) in db.execute("select url from item where sid=? and recheck=1 order by checked", (sid,))
+              if site(link)==platform][:5]
     pages=[]
     feed_errors=[]
     for feed in searches(url,rules,platform):
@@ -581,19 +597,17 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                 feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
         except (OSError,ValueError,http.client.HTTPException) as exc:
             scan_log.debug("Ошибка загрузки выдачи id=%s domain=%s %s", sid, platform, failure_context(exc))
-            if getattr(exc, "code", None) in (429, 439):
+            if isinstance(exc, MarketplaceChallenge) or getattr(exc, "code", None) in (403, 429, 439):
                 raise
             feed_errors.append(str(exc)[:100])
-            if getattr(exc, "code", None) == 403:
-                break
-    if not pages:
+    if not pages and not queued:
         raise ValueError("; ".join(dict.fromkeys(feed_errors))[:160] or "Нет доступных карточек")
     urls=list(dict.fromkeys(u for group in zip_longest(*pages) for u in group if u))
     checked = {link: seen for link, seen in db.execute("select url,checked from item where sid=?", (sid,))}
     new_links = [link for link in urls if link not in checked][:15]
     old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
     count = errors = missing_geo = 0
-    for link in new_links + old_links:
+    for link in list(dict.fromkeys(queued + new_links + old_links))[:30]:
         time.sleep(3)
         try:
             page=fetch(link)
@@ -627,8 +641,11 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                         card += f"\nДо точки поиска: {km:.1f} км ({basis})."
         except Exception as exc:
             scan_log.debug("Ошибка карточки id=%s domain=%s %s", sid, platform, failure_context(exc))
-            if getattr(exc, "code", None) in (403, 429, 439):
+            if isinstance(exc, MarketplaceChallenge) or getattr(exc, "code", None) in (403, 429, 439):
                 raise
+            if link in queued:
+                with db:
+                    db.execute("update item set recheck=0 where sid=? and url=?", (sid,link))
             errors += 1
             if errors >= 4:
                 break

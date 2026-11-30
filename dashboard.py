@@ -42,7 +42,7 @@ def listing_page(db, uid, query, site):
     pages = max(1, (count+page_size-1)//page_size)
     page = max(1, min(int(value('page') or 1), pages))
     records = db.execute("""select item.rowid as item_id,item.url,item.state,item.title,item.description,
-                                   item.price,item.card,item.checked,item.photos,item.year,sub.name,listing_source(item.url) as platform"""
+                                   item.price,item.card,item.checked,item.recheck,item.photos,item.year,sub.name,listing_source(item.url) as platform"""
                          +where+' order by item.rowid desc limit ? offset ?',
                          (*params,page_size,(page-1)*page_size))
     listings = [dict(record) for record in records]
@@ -50,7 +50,7 @@ def listing_page(db, uid, query, site):
         listing['photos'] = json.loads(listing['photos'] or '[]')
         listing['history'] = [list(row) for row in db.execute(
             'select price,observed from price_history where item_id=? order by observed desc,rowid desc limit 10',
-            (listing.pop('item_id'),))]
+            (listing['item_id'],))]
     return {'listings':listings, 'total':count, 'page':page, 'pages':pages}
 
 
@@ -90,7 +90,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
         def log_request(self,code='-',size='-'):
             route = getattr(self,'path','').partition('?')[0]
             supported = {'/','/data','/listings','/radar.js','/radar.css','/garage.webp','/login','/logout',
-                         '/sub','/toggle','/quote','/delquote','/invite','/revoke'}
+                         '/sub','/recheck','/toggle','/quote','/delquote','/invite','/revoke'}
             method = self.command if self.command in ('GET','POST') else 'other'
             level = logging.WARNING if isinstance(code,int) and code >= 500 else logging.DEBUG
             web_log.log(level,"HTTP method=%s route=%s status=%s elapsed_ms=%d",
@@ -258,6 +258,18 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                                 return self.respond(404,{'error':'Подборка не найдена'})
                         else:
                             db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,source_urls,ranges,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
+                    elif self.path=='/recheck':
+                        item_id = number('item_id')
+                        row = db.execute("""select sub.id,sub.active,item.url,sub.url,sub.source_urls from item
+                                            join sub on sub.id=item.sid where item.rowid=? and sub.uid=?""",(item_id,uid)).fetchone()
+                        if not row:
+                            return self.respond(404,{'error':'Объявление не найдено'})
+                        sid, active, item_url, primary_url, sources = row
+                        selected = json.loads(sources) or {site(primary_url): primary_url}
+                        if not active or site(item_url) not in selected:
+                            return self.respond(400,{'error':'Включи подборку и площадку для повторной проверки.'})
+                        db.execute('update item set recheck=1 where rowid=?',(item_id,))
+                        db.execute('update sub set due=0,revision=revision+1 where id=?',(sid,))
                     elif self.path=='/toggle':
                         db.execute('update sub set active=1-active,due=0,revision=revision+1 where uid=? and id=?',(uid,number('id')))
                     elif self.path=='/quote':

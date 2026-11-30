@@ -114,16 +114,20 @@ function listingsView(){
 }
 const listingStatuses={...statuses,incomplete:'Данных для проверки не хватило'};
 function listingGallery(photos){
- if(!photos?.length)return '';
+ if(!photos?.length)return '<p class="muted photo-note">Фото ещё не получены.</p>';
  function picture(src,caption){
    const url=escape(src);
    return '<a href="'+url+'" target="_blank" rel="noopener noreferrer" aria-label="'+caption+'">'+
-     '<img src="'+url+'" alt="'+caption+'" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a>';
+     '<img src="'+url+'" alt="'+caption+'" loading="lazy" decoding="async" referrerpolicy="no-referrer"><span class="photo-fallback" hidden>Снимок недоступен. Открыть ссылку ↗</span></a>';
  }
  const rest=photos.slice(1).map((src,index)=>picture(src,'Фото '+(index+2))).join('');
  return '<div class="listing-gallery">'+picture(photos[0],'Фото 1')+
    (rest?'<details><summary>Ещё фото ('+(photos.length-1)+')</summary><div class="gallery-grid">'+rest+'</div></details>':'')+'</div>';
 }
+app.addEventListener('error',event=>{
+ const photo=event.target;
+ if(photo.matches?.('.listing-gallery img')){photo.hidden=true;photo.nextElementSibling.hidden=false}
+},true);
 function listingCard(item){
  const fallback=item.card.split('\n')[0];
  const prefix=item.name+' · ';
@@ -134,7 +138,7 @@ function listingCard(item){
    '<div class="offer-heading"><h2>'+escape(title)+'</h2><b>'+(item.price?money(item.price):'Цена не прочитана')+'</b></div>'+
    (item.year?'<small>Год выпуска '+escape(item.year)+'</small> ':'')+
    (stamp?'<small>Проверено '+escape(stamp)+'</small>':'')+'<div class="offer-actions">'+
-   '<a href="'+escape(item.url)+'" target="_blank" rel="noopener noreferrer">Открыть на площадке ↗</a></div>'+
+   '<a href="'+escape(item.url)+'" target="_blank" rel="noopener noreferrer">Открыть на площадке ↗</a> '+(item.item_id?'<button type="button" data-recheck="'+item.item_id+'" '+(item.recheck?'disabled':'')+'>'+(item.recheck?'В очереди':'Перепроверить')+'</button>':'')+'</div>'+
    listingGallery(item.photos)+'<details><summary>Описание продавца</summary><pre>'+escape(item.description||'Описание появится после успешной проверки карточки.')+'</pre></details>'+
    (item.card?'<details><summary>Результат проверки</summary><pre>'+escape(item.card)+'</pre></details>':'')+priceHistory(item)+'</article>';
 }
@@ -592,6 +596,11 @@ if(f.dataset.action==='/sub'){
 }
 await api(f.dataset.action,payload);editing=null;msg.textContent=f.dataset.action==='/login'?'':'Сохранено';await refresh()}catch(e){fail(e)}};
 app.onchange=e=>{if(e.target.id==='filter'){filter=e.target.value;draw()}if(e.target.id==='mode'){mode=e.target.value;draw()}};
-app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.listingPage){await loadListings(Number(d.listingPage));document.querySelector('.listing-filters')?.scrollIntoView();return}if(d.click==='reset-listings'){listingFilters={};listingPage=1;draw();return}if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
+app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.recheck){
+ const button=e.target.closest('button');
+ await api('/recheck',{item_id:d.recheck});
+ button.disabled=true;button.textContent='В очереди';
+ return;
+}if(d.listingPage){await loadListings(Number(d.listingPage));document.querySelector('.listing-filters')?.scrollIntoView();return}if(d.click==='reset-listings'){listingFilters={};listingPage=1;draw();return}if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
 exit.onclick=async()=>{try{await api('/logout',{});tab='Объявления';listingFilters={};listingPage=1;editing=null;msg.textContent='';login()}catch(e){fail(e)}};
 refresh().catch(e=>{if(data||e.message!=='Требуется вход')fail(e)});
