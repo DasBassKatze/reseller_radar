@@ -78,6 +78,26 @@ class RadarFiltersTest(unittest.TestCase):
             self.assertEqual(self.db.execute('select sent from item').fetchone(),(1,))
             self.assertEqual(self.db.execute('select price from price_history where item_id=? order by rowid',(item_id,)).fetchall(),[(750000,),(700000,)])
 
+    def test_youla_state_matches_card_id_and_reads_price(self):
+        url='https://youla.ru/moskva/auto/ford-focus-6b0019f60aa1ed23080e9494'
+        state={'entities':{'products':[{'id':'unrelated','name':'Другая карточка','price':200},
+                                     {'id':url[-24:],'url':url,'name':'Ford Focus','price':65000000,
+                                      'description':'Описание продавца'}]}}
+        page=radar.Page(url)
+        page.feed('<script>window.__YOULA_STATE__ = '+json.dumps(state)+'</script>')
+        self.assertEqual(radar.links(page,url),[url])
+        self.assertEqual(radar.listing_price(page),650000)
+        self.assertEqual(page.field('description'),'Описание продавца')
+
+    def test_farpost_document_marker(self):
+        url='https://www.farpost.ru/dalnegorsk/auto/sale/prodazha-avtomobilja-139514596.html'
+        page=radar.Page(url)
+        page.feed('<h1>Honda Stream</h1><span data-bulletin-price="390000"></span>'
+                  '<span data-field="hasDocuments">Без ПТС</span><p data-field="text">Описание</p>')
+        self.assertEqual(radar.listing_price(page),390000)
+        row=(1,'интерес','Honda',url,0,0,0,0)
+        self.assertEqual(radar.assess(page,row,self.db,('1','','',''),'')[0],'risk')
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

@@ -5,7 +5,18 @@ const escape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 const money=v=>Number(v).toLocaleString('ru-RU')+' ₽';
 const statuses={ok:'Подходит',review:'Нужна проверка',risk:'Стоп-признак'};
 function opts(values,current){return values.map(v=>'<option '+(v===current?'selected':'')+'>'+escape(v)+'</option>').join('')}
-function field(k,label,value='',type='text',required=false){return '<label>'+label+'<input name="'+k+'" type="'+type+'" value="'+escape(value)+'" '+(required?'required':'')+(type==='number'?' min="0" max="1000000000000"':'')+'></label>'}
+const hints={
+ name:'Например, Focus III до 700 000 ₽', cap:'0 снимает ограничение по цене',
+ target:'За сколько планируешь продать', costs:'Ремонт, доставка и другие расходы',
+ minimum:'Сколько должно остаться после расходов', brand:'Например, Ford', model:'Например, Focus',
+ gen:'Например, III или W203', price:'Укажи цену за одну деталь', source:'Вставь HTTPS-ссылку на запчасть',
+ url:'Вставь ссылку на результаты поиска. Пустое поле использует общую выдачу площадки.',
+ code:'Код из ответа бота на /web'
+};
+function field(key,label,value='',type='text',required=false){
+ const hint=hints[key];
+ return '<label>'+label+'<input name="'+key+'" type="'+type+'" value="'+escape(value)+'" '+(required?'required':'')+(type==='number'?' min="0" max="1000000000000"':'')+(hint?' aria-describedby="hint-'+key+'"':'')+'>'+(hint?'<small id="hint-'+key+'">'+escape(hint)+'</small>':'')+'</label>';
+}
 async function api(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{});const res=await r.json();if(!r.ok){if(r.status===401)login();throw Error(res.error||'Ошибка запроса')}return res}
 function login(){data=null;exit.hidden=true;document.querySelector('#identity').textContent='';app.innerHTML='<section id="login"><h1>Личный кабинет</h1><p>Отправь боту команду <b>/web</b> и введи полученный одноразовый код.</p><form data-action="/login">'+field('code','Код из Telegram','','text',true)+'<button class="primary">Войти</button></form></section>'}
 async function refresh(){data=await api('/data');draw()}
@@ -35,39 +46,67 @@ function reportCard(group){
 }
 function report(){let items=data.items.filter(i=>(!filter||i.state===filter)&&(!mode||i.mode===mode));return '<div class="stats">'+[['Подходят','ok'],['На проверке','review'],['Стоп-признаки','risk']].map(([n,s])=>'<div class="stat">'+n+'<strong>'+data.items.filter(x=>x.state===s).length+'</strong></div>').join('')+'</div><div class="tools"><select aria-label="Статус" id="filter"><option value="">Все статусы</option>'+Object.entries(statuses).map(([k,v])=>'<option value="'+k+'" '+(k===filter?'selected':'')+'>'+v+'</option>').join('')+'</select><select aria-label="Режим" id="mode"><option value="">Все режимы</option>'+opts(['интерес','перепродажа'],mode)+'</select><button data-click="refresh">Обновить</button></div>'+ (groupReports(items).map(reportCard).join('')||'<section>Здесь появятся отчёты по объявлениям. Источники и состояние опроса доступны в подборках.</section>')}
 function vehicleRow(rule=['','','','']){
- const levels=['Страна марки','Марка','Модель','Поколение'];
  const block=document.createElement('div');
  block.className='vehicle';
  const names=rule.slice();
  const id='v'+(++rowId);
- function choices(i){
-   const country=data.catalog[names[0]]||Object.assign({},...Object.values(data.catalog));
-   const models=country[names[1]]||{};
-   return [Object.keys(data.catalog),Object.keys(country),Object.keys(models),(models[names[2]]||'').split(' ').filter(Boolean)][i];
+ const allBrands=Object.assign(Object.create(null),...Object.values(data.catalog));
+ const levels=['Страна марки','Марка','Модель','Поколение'];
+ const guidance=['Оставь пустым для любой страны','Выбери из списка или введи вручную','Введи первые буквы или полное название','Например, III или W203. Пустое поле включает все поколения.'];
+ block.innerHTML=levels.map((label,i)=>'<label>'+label+'<input data-level="'+i+'" list="'+id+i+'" maxlength="64" aria-describedby="'+id+'hint'+i+'"><datalist id="'+id+i+'"></datalist><small id="'+id+'hint'+i+'">'+guidance[i]+'</small></label>').join('')+
+   '<div class="make-catalog"><strong>Популярные марки</strong><div class="make-list" data-popular></div>'+
+   '<details><summary>Все марки</summary><label>Поиск по каталогу<input type="search" data-brand-search placeholder="Например, Saab"></label><div class="make-list" data-all></div></details></div>'+
+   '<button type="button" aria-label="Удалить условие">Убрать условие</button>';
+ const inputs=[...block.querySelectorAll('[data-level]')];
+ const lists=[...block.querySelectorAll('datalist')];
+ const all=block.querySelector('[data-all]');
+ const search=block.querySelector('[data-brand-search]');
+ function brands(){return Object.hasOwn(data.catalog,names[0])?data.catalog[names[0]]:allBrands}
+ function buttons(choices){
+   return choices.map(name=>'<button type="button" class="compact" data-make="'+escape(name)+'" aria-pressed="'+(names[1]===name)+'">'+escape(name)+'</button>').join('')||'<small>Марки не найдены</small>';
  }
- block.innerHTML=levels.map((label,i)=>'<label>'+label+'<input data-level="'+i+'" list="'+id+i+'" maxlength="64" placeholder="'+['Любая','Любая','Любая','Любое'][i]+'"><datalist id="'+id+i+'"></datalist></label>').join('')+'<button type="button" aria-label="Удалить условие">Убрать</button>';
- const inputs=[...block.querySelectorAll('input')];
+ function updateCatalog(){
+   const term=search.value.trim().toLowerCase();
+   const choices=Object.keys(brands()).filter(name=>name.toLowerCase().includes(term));
+   all.innerHTML=buttons(choices.sort((a,b)=>a.localeCompare(b,'ru')));
+ }
  function update(){
-   inputs.forEach((el,i)=>{
-     el.disabled=i>=2&&!names[i-1];
-     el.value=names[i];
-     block.querySelectorAll('datalist')[i].innerHTML=choices(i).sort((a,b)=>a.localeCompare(b,'ru')).map(v=>'<option value="'+escape(v)+'"></option>').join('');
+   const makes=brands();
+   const models=Object.hasOwn(makes,names[1])?makes[names[1]]:{};
+   const gens=Object.hasOwn(models,names[2])?models[names[2]].split(' ').filter(Boolean):[];
+   const choices=[Object.keys(data.catalog),Object.keys(makes),Object.keys(models),gens];
+   inputs.forEach((input,i)=>{
+     input.disabled=i>=2&&!names[i-1];
+     if(input.value!==names[i])input.value=names[i];
+     lists[i].innerHTML=choices[i].sort((a,b)=>a.localeCompare(b,'ru')).map(v=>'<option value="'+escape(v)+'"></option>').join('');
    });
+   block.querySelector('[data-popular]').innerHTML=buttons(data.popular.filter(name=>Object.hasOwn(makes,name)));
+   if(block.querySelector('details').open)updateCatalog();
  }
- inputs.forEach((el,i)=>el.oninput=()=>{
-   names[i]=el.value;
+ function choose(i,value){
+   names[i]=value;
    for(let j=i+1;j<names.length;j++)names[j]='';
    update();
- });
- block.querySelector('button').onclick=()=>block.remove();
- update();return block;
+ }
+ inputs.forEach((input,i)=>input.oninput=()=>choose(i,input.value));
+ block.querySelector('details').ontoggle=()=>{if(block.querySelector('details').open)updateCatalog()};
+ search.oninput=updateCatalog;
+ block.querySelector('.make-catalog').onclick=e=>{
+   if(e.target.dataset.make){
+     choose(1,e.target.dataset.make);
+     inputs[2].focus();
+   }
+ };
+ block.querySelector('[aria-label="Удалить условие"]').onclick=()=>block.remove();
+ update();
+ return block;
 }
 let rowId=0;
 function subscriptions(){
  const x=editing||{};
  const host=x.url?new URL(x.url).hostname:'www.avito.ru';
  const platform=Object.keys(data.platforms).find(p=>host===p||host.endsWith('.'+p))||'avito.ru';
- return '<section><h2>'+(x.id?'Изменить подборку':'Новая подборка')+'</h2><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Площадка<select name="platform">'+Object.entries(data.platforms).map(([p,[name]])=>'<option value="'+escape(p)+'" '+(p===platform?'selected':'')+'>'+escape(name)+'</option>').join('')+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" required value="'+escape(x.minutes||45)+'"></label><div class="wide">'+field('url','Ссылка на региональную или сохранённую выдачу (по желанию)',x.url||'','url')+'</div><fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Достаточно совпадения с одной строкой. Пустой список включает все марки.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-click="locate">Моё местоположение</button><div class="geo"><label>Центр поиска<select id="city"><option value="">Свои координаты</option>'+opts(Object.keys(data.cities))+'</select></label><label>Широта<input name="lat" type="number" step="any" min="-90" max="90" value="'+escape(x.lat)+'"></label><label>Долгота<input name="lon" type="number" step="any" min="-180" max="180" value="'+escape(x.lon)+'"></label><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'number')).join('')+'<button class="primary">Сохранить подборку</button></form></section>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(new URL(s.url).hostname)+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
+ return '<section><h2>'+(x.id?'Изменить подборку':'Новая подборка')+'</h2><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Площадка<select name="platform">'+Object.entries(data.platforms).map(([p,[name]])=>'<option value="'+escape(p)+'" '+(p===platform?'selected':'')+'>'+escape(name)+'</option>').join('')+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" title="От 10 минут до суток" required value="'+escape(x.minutes||45)+'"><small>От 10 минут до суток</small></label><div class="wide">'+field('url','Ссылка на региональную или сохранённую выдачу (по желанию)',x.url||'','url')+'</div><fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Достаточно совпадения с одной строкой. Пустой список включает все марки.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-click="locate">Моё местоположение</button><div class="geo"><label>Центр поиска<select id="city"><option value="">Свои координаты</option>'+opts(Object.keys(data.cities))+'</select></label><label>Широта<input name="lat" type="number" step="any" min="-90" max="90" placeholder="55.7558" value="'+escape(x.lat)+'"></label><label>Долгота<input name="lon" type="number" step="any" min="-180" max="180" placeholder="37.6173" value="'+escape(x.lon)+'"></label><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'number')).join('')+'<button class="primary">Сохранить подборку</button></form></section>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(new URL(s.url).hostname)+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
 }
 function initVehicles(){
  const rows=document.querySelector('#vehicleRows');
@@ -88,7 +127,7 @@ function draw(){exit.hidden=false;document.querySelector('#identity').textConten
 function fail(e){msg.textContent=e.message}
 app.onsubmit=async e=>{e.preventDefault();let f=e.target;try{const payload=Object.fromEntries(new FormData(f));
 if(f.dataset.action==='/sub'){
- payload.rules=[...f.querySelectorAll('.vehicle')].map(row=>[...row.querySelectorAll('input')].map(el=>el.value.trim())).filter(rule=>rule.some(Boolean));
+ payload.rules=[...f.querySelectorAll('.vehicle')].map(row=>[...row.querySelectorAll('[data-level]')].map(el=>el.value.trim())).filter(rule=>rule.some(Boolean));
  if(editing){for(const k of ['brand','model','gen'])payload[k]=editing[k]||''}
  if(Number(payload.radius)>0&&(payload.lat===''||payload.lon===''))throw Error('Выбери центр поиска или введи координаты.');
 }

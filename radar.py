@@ -32,7 +32,9 @@ CONF = Path("settings.json")
 LOG = logging.handlers.RotatingFileHandler("radar.log", maxBytes=500000, backupCount=3, encoding="utf8")
 logging.basicConfig(level=logging.INFO, handlers=[LOG], format="%(asctime)s %(message)s")
 SITES = {"drom.ru": r"/\d+\.html$", "auto.ru": r"/cars/(?:used|new)/sale/.+/\d+[-\w]*/?$",
-         "avito.ru": r"/[^/]+_\d+/?$"}
+         "avito.ru": r"/[^/]+_\d+/?$",
+         "farpost.ru": r"/[^/]+/.+?/[\w%-]+-[0-9]{6,}\.html$",
+         "youla.ru": r"/[^/]+/.+?/[\w%-]+-[a-f0-9]{24}/?$"}
 RULES = {
     "разбор": r"\b(?:на разбор\w*|в разбор\w*|по запчастям|на запчасти|авторазбор\w*)\b",
     "документы": r"\b(?:без (?:док\w*|птс|стс)|(?:документ\w*|птс|стс) (?:нет|утерян\w*|отсутств\w*)|нет (?:документ\w*|птс|стс))\b",
@@ -48,7 +50,7 @@ def site(url):
     for domain in SITES:
         if parts.username is None and parts.password is None and parts.scheme == "https" and parts.port in (None,443) and not parts.username and (parts.hostname == domain or (parts.hostname or "").endswith("." + domain)):
             return domain
-    raise ValueError("Нужна HTTPS-ссылка на Дром, Авито или Авто.ру")
+    raise ValueError("Нужна HTTPS-ссылка на поддерживаемую площадку")
 
 
 def flags(text):
@@ -58,8 +60,11 @@ def flags(text):
 
 
 class Page(HTMLParser):
-    def __init__(self):
+    def __init__(self, url=""):
         super().__init__()
+        self.url = url
+        self.domain = site(url) if url else ""
+        self.unavailable = False
         self.links, self.meta, self.fields, self.stack = [], {}, {}, []
 
     def handle_starttag(self, tag, attrs):
@@ -81,6 +86,13 @@ class Page(HTMLParser):
             key = "description"
         if prop == "price" or "item-view/item-price" in marker:
             key = "price"
+        if self.domain == "farpost.ru":
+            if a.get("data-field") in ("text", "hasDocuments"):
+                key = "description" if a["data-field"] == "text" else "documents"
+            if a.get("data-bulletin-price"):
+                self.meta["price"] = a["data-bulletin-price"]
+        if tag == "script" and self.domain == "youla.ru":
+            key = key or "youla_script"
         if tag == "h1":
             key = "title"
         if tag not in {"meta","link","img","input","br","hr","source","area","base","col","embed","param","track","wbr"}:
@@ -95,8 +107,47 @@ class Page(HTMLParser):
     def handle_data(self, data):
         for _, key in reversed(self.stack):
             if key:
-                self.fields.setdefault(key, []).append(data)
+                if key == "youla_script":
+                    self.read_youla(data)
+                else:
+                    self.fields.setdefault(key, []).append(data)
                 break
+
+    def read_youla(self, script):
+        marker = "window.__YOULA_STATE__"
+        if not script.lstrip().startswith(marker):
+            return
+        try:
+            state, _ = json.JSONDecoder().raw_decode(script.split("=",1)[1].lstrip())
+            products = state["entities"].get("products", [])
+        except (IndexError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
+            return
+        if not isinstance(products,list):
+            return
+        path = urlsplit(self.url).path.rstrip("/")
+        identifier = re.search(r"-([a-f0-9]{24})$",path)
+        for product in products:
+            if not isinstance(product,dict):
+                continue
+            address = product.get("url")
+            if isinstance(address,str):
+                self.links.append(address)
+            if not identifier or product.get("id") != identifier[1]:
+                continue
+            self.unavailable = bool(product.get("isSold") or product.get("isArchived"))
+            for external, internal in (("name","title"),("description","description")):
+                if isinstance(product.get(external),str):
+                    self.fields[internal] = [product[external]]
+            amount = product.get("discountedPrice")
+            if type(amount) is not int:
+                amount = product.get("price")
+            if type(amount) is int and 0 <= amount <= 10**14:
+                self.meta["price"] = f"{amount // 100}.{amount % 100:02d}"
+            location = product.get("location")
+            if isinstance(location,dict):
+                for key in ("latitude","longitude"):
+                    if type(location.get(key)) in (int,float):
+                        self.meta[key] = str(location[key])
 
     def field(self, key):
         return " ".join(" ".join(self.fields.get(key, [])).split())
@@ -142,8 +193,9 @@ def fetch(url):
             raw=response.read(6000001)
             if len(raw)>6000000:
                 raise ValueError("Слишком большая страница")
-            parser=Page()
-            parser.feed(raw.decode(response.headers.get_content_charset() or "utf-8","replace"))
+            charset = response.headers.get_content_charset() or ("windows-1251" if domain == "farpost.ru" else "utf-8")
+            parser=Page(url)
+            parser.feed(raw.decode(charset,"replace"))
             return parser
         finally:
             conn.close()
@@ -165,7 +217,7 @@ def links(page, url):
 
 def listing_price(page):
     price = page.meta.get("product:price:amount") or page.meta.get("price") or page.field("price")
-    match = re.fullmatch(r"([\d\s\xa0]+)(?:[.,]00?)?\s*(?:₽|руб\.?)?", price.strip())
+    match = re.fullmatch(r"([\d\s\xa0]+)(?:[.,]\d{1,2})?\s*(?:₽|руб\.?)?", price.strip())
     digits = "".join(match[1].split()) if match else ""
     return int(digits) if 0 < len(digits) <= 12 else 0
 
@@ -196,6 +248,8 @@ def vehicle_vin(page):
 
 def assess(page, subscription, db, vehicle, key):
     _, mode, name, _, cap, target, costs, minimum = subscription
+    if page.unavailable:
+        return "skip", ""
     title = page.field("title") or page.meta.get("og:title", "")
     if not title or re.search("captcha|капча|доступ ограничен|проверка браузера", title, re.I):
         raise ValueError("Карточка недоступна")
@@ -203,7 +257,7 @@ def assess(page, subscription, db, vehicle, key):
     if cap and price > cap:
         return "skip", ""
     desc = page.field("description") or page.meta.get("description:full","")
-    reasons = flags(title + ". " + (desc or page.meta.get("og:description", "")))
+    reasons = flags(title + ". " + page.field("documents") + ". " + (desc or page.meta.get("og:description", "")))
     if reasons:
         return "risk", ", ".join(reasons)
     missing = []
@@ -337,12 +391,15 @@ def scan(db, row, key, search_pages, revision=None):
     feed_errors=[]
     for feed in searches(url,rules,site(url)):
         try:
+            if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
+                pages.append([feed])
+                continue
             if feed not in search_pages:
                 search_pages[feed]=links(fetch(feed),feed)
             if search_pages[feed]:
                 pages.append(search_pages[feed])
             else:
-                feed_errors.append("пустая выдача или недоступная разметка")
+                feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
         except (OSError,ValueError,http.client.HTTPException) as exc:
             feed_errors.append(str(exc)[:100])
             if getattr(exc,"code",None) in (403,429):

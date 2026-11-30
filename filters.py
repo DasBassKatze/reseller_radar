@@ -1,12 +1,15 @@
 """Subscription search criteria and local vehicle catalog."""
 import json
 import math
+from pathlib import Path
 from repairs import cartext, compatible, phrase
 
 PLATFORMS = {
     'avito.ru': ('Авито', 'https://www.avito.ru/rossiya/avtomobili'),
     'drom.ru': ('Дром', 'https://auto.drom.ru/'),
     'auto.ru': ('Авто.ру', 'https://auto.ru/cars/used/'),
+    'farpost.ru': ('FarPost', 'https://www.farpost.ru/auto/sale/'),
+    'youla.ru': ('Юла', 'https://youla.ru/all/auto'),
 }
 # Country is the historical origin of the marque. Trim and restyling are not generations.
 CATALOG = {
@@ -27,6 +30,13 @@ CATALOG = {
     'Италия': {'Fiat':{'Panda':'I II III'},'Alfa Romeo':{'Giulia':''}},
     'Испания': {'SEAT':{'Leon':'I II III IV'}},
 }
+POPULAR = []
+for country, brand, popular, models in json.loads(Path(__file__).with_name('car_catalog.json').read_text(encoding='utf-8')):
+    if popular:
+        POPULAR.append(brand)
+    existing = CATALOG.setdefault(country, {}).setdefault(brand, {})
+    for model in models:
+        existing.setdefault(model, '')
 CITIES = {'Москва':[55.7558,37.6173],'Санкт-Петербург':[59.9343,30.3351],'Екатеринбург':[56.8389,60.6057],'Казань':[55.7961,49.1064],'Новосибирск':[55.0084,82.9357],'Краснодар':[45.0355,38.9753],'Нижний Новгород':[56.3269,44.0059],'Самара':[53.1959,50.1002],'Владивосток':[43.1155,131.8855]}
 def criteria(value):
     if not isinstance(value,list) or len(value)>40:
@@ -111,7 +121,7 @@ def searches(url, rules, platform):
         feed=url
         if brand and platform=='avito.ru':
             feed=url+'?'+urlencode({'q':(brand+' '+model).strip(),'s':104})
-        elif brand and fullmatch('[a-zA-Z0-9]+',brand):
+        elif brand and platform in ('drom.ru', 'auto.ru') and fullmatch('[a-zA-Z0-9]+',brand):
             prefix=brand.lower()+'/'
             if model and fullmatch('[a-zA-Z0-9]+',model):
                 prefix+=model.lower()+'/'
