@@ -1,0 +1,197 @@
+import json
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from filters import CATALOG, CITIES, PLATFORMS, criteria, point
+from repairs import PARTS, QUAL, cartext
+
+def start_web(cfg,connect,site,issue,redeem,digest):
+    public=cfg.get('web_url','http://127.0.0.1:8787').rstrip('/')
+    origin=urlsplit(public)
+    if origin.scheme not in ('https','http') or not origin.netloc or origin.path:
+        raise ValueError('web_url должен содержать адрес кабинета без пути')
+    if origin.scheme=="http" and origin.hostname not in ("localhost","127.0.0.1","::1"):
+        raise ValueError("Для удалённого кабинета укажите HTTPS-адрес обратного прокси.")
+    allowed={origin.netloc.lower()}
+    attempts={}
+    guard=threading.Lock()
+    class Server(ThreadingHTTPServer):
+        slots=threading.BoundedSemaphore(24)
+        def process_request(self,request,address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            request.settimeout(12)
+            super().process_request(request,address)
+        def process_request_thread(self,request,address):
+            try:
+                super().process_request_thread(request,address)
+            finally:
+                self.slots.release()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+
+        def respond(self,status,data,cookie=None,mime=None):
+            is_html=isinstance(data,bytes)
+            body=data if is_html else json.dumps(data,ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header('Content-Type',(mime or ('text/html' if is_html else 'application/json'))+'; charset=utf-8')
+            self.send_header('Content-Length',str(len(body)))
+            self.send_header('Cache-Control','no-store')
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.send_header('Referrer-Policy','no-referrer')
+            self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            if origin.scheme=='https':
+                self.send_header('Strict-Transport-Security','max-age=31536000')
+            if cookie is not None:
+                self.send_header('Set-Cookie','radar='+cookie+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+('604800' if cookie else '0')+('; Secure' if origin.scheme=='https' else ''))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.dispatch(False)
+
+        def do_POST(self):
+            self.dispatch(True)
+
+        def dispatch(self,post):
+            if self.headers.get('Host','').lower() not in allowed:
+                return self.respond(403,{'error':'Недопустимый адрес кабинета'})
+            if self.path=='/' and not post:
+                return self.respond(200,Path(__file__).with_name('dashboard.html').read_bytes())
+            assets={'/radar.js':'application/javascript','/radar.css':'text/css'}
+            if not post and self.path in assets:
+                return self.respond(200,Path(__file__).with_name(self.path[1:]).read_bytes(),mime=assets[self.path])
+            try:
+                args={}
+                if post:
+                    if self.headers.get('Origin')!=public or self.headers.get('Content-Type','').split(';')[0]!='application/json':
+                        return self.respond(403,{'error':'Недопустимый запрос'})
+                    size=int(self.headers.get('Content-Length',0))
+                    if not 0<size<=16384:
+                        raise ValueError('Недопустимый размер запроса')
+                    args=json.loads(self.rfile.read(size))
+                    if not isinstance(args,dict):
+                        raise ValueError('Ожидался объект')
+                cookie=SimpleCookie(self.headers.get('Cookie','')).get('radar')
+                token=digest(cookie.value if cookie else '')
+                with closing(connect()) as db, db:
+                    if self.path=='/login' and post:
+                        with guard:
+                            now=time.monotonic()
+                            ip=self.client_address[0]
+                            if len(attempts)>=2048:
+                                for k in list(attempts):
+                                    if attempts[k][0]<=now:
+                                        del attempts[k]
+                            expiry,count=attempts.get(ip,(0,0))
+                            if expiry<=now:
+                                expiry,count=now+60,0
+                            if count>=12 or (ip not in attempts and len(attempts)>=2048):
+                                return self.respond(429,{'error':'Повторите вход через минуту'})
+                            attempts[ip]=(expiry,count+1)
+                        row=redeem(db,'login',str(args.get('code','')).strip())
+                        if not row:
+                            return self.respond(401,{'error':'Код истёк или уже использован. Отправь /web боту.'})
+                        session=issue(db,'session',row[0],604800)
+                        db.commit()
+                        return self.respond(200,{},session)
+                    row=db.execute("select member.uid from ticket join member using(uid) where digest=? and kind='session' and expires>?",(token,time.time())).fetchone()
+                    if not row:
+                        return self.respond(401,{'error':'Требуется вход'})
+                    uid=row[0]
+                    admin=bool(db.execute("select 1 from config where key='owner' and value=?",(uid,)).fetchone())
+                    if not post and self.path=='/data':
+                        db.row_factory=sqlite3.Row
+                        def rows(sql):
+                            return [dict(r) for r in db.execute(sql,(uid,))]
+                        return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,cities=CITIES,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
+                            subs=rows('select * from sub where uid=? order by id desc'),
+                            items=rows("select item.url,card,state,sub.name,sub.mode from item join sub on sid=id where uid=? and state in ('ok','review','risk') order by item.rowid desc limit 100"),
+                            quotes=rows('select rowid as id,* from quote where uid=? order by created desc'),
+                            members=[r[0] for r in db.execute('select uid from member')] if admin else []))
+                    if not post:
+                        return self.respond(404,{})
+                    def val(k,limit=120):
+                        v=str(args.get(k,'')).strip()
+                        if len(v)>limit:
+                            raise ValueError('Слишком длинное значение')
+                        return v
+                    def number(k):
+                        n=int(val(k) or 0)
+                        if not 0<=n<=10**12:
+                            raise ValueError('Проверьте сумму')
+                        return n
+                    if self.path=='/logout':
+                        db.execute('delete from ticket where digest=?',(token,))
+                        db.commit()
+                        return self.respond(200,{},'')
+                    if self.path=='/sub':
+                        name,mode,url=val('name'),val('mode'),val('url',2048)
+                        platform=val('platform') or site(url)
+                        if platform not in PLATFORMS:
+                            raise ValueError('Неизвестная площадка')
+                        url=url or PLATFORMS[platform][1]
+                        if site(url)!=platform:
+                            raise ValueError('Ссылка должна вести на выбранную площадку')
+                        minutes=int(args.get('minutes',45))
+                        if not 10<=minutes<=1440 or str(minutes)!=str(args.get('minutes',45)):
+                            raise ValueError('Интервал от 10 до 1440 минут')
+                        rules=json.dumps(criteria(args.get('rules',[])),ensure_ascii=False)
+                        radius=float(args.get('radius') or 0)
+                        if not 0<=radius<=20040:
+                            raise ValueError('Недопустимый радиус')
+                        lat,lon=point(args.get('lat'),args.get('lon')) if radius else (None,None)
+                        sums=[number(k) for k in ('cap','target','costs','minimum')]
+                        car=[cartext(val(k)) for k in ('brand','model','gen')]
+                        if not name or mode not in ('интерес','перепродажа') or (mode=='перепродажа' and not sums[1]) or (any(car) and not all(car)):
+                            raise ValueError('Проверьте название, цену продажи и комплект полей автомобиля')
+                        params=(name,mode,url,*sums,*car,minutes,rules,lat,lon,radius)
+                        if val('id'):
+                            updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
+                            if not updated.rowcount:
+                                return self.respond(404,{'error':'Подборка не найдена'})
+                            db.execute("delete from item where sid=? and state='skip'",(number('id'),))
+                        else:
+                            db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
+                    elif self.path=='/toggle':
+                        db.execute('update sub set active=1-active,due=0,revision=revision+1 where uid=? and id=?',(uid,number('id')))
+                    elif self.path=='/quote':
+                        car=[cartext(val(k)) for k in ('brand','model','gen')]
+                        part=val('part')
+                        extra=val('qual').split()
+                        source=val('source',1500)
+                        u=urlsplit(source)
+                        if not all(car) or part not in PARTS or any(x not in QUAL for x in extra) or not number('price') or u.scheme!='https' or not u.hostname:
+                            raise ValueError('Проверьте автомобиль, деталь, цену и HTTPS-ссылку')
+                        part=' '.join([part]+[q for q in QUAL if q in extra])
+                        db.execute('insert or replace into quote values(?,?,?,?,?,?,?,?)',(uid,*car,part,number('price'),source,time.time()))
+                    elif self.path=='/delquote':
+                        db.execute('delete from quote where rowid=? and uid=?',(number('id'),uid))
+                    elif self.path=='/invite' and admin:
+                        code=issue(db,'invite',uid,86400)
+                        db.commit()
+                        return self.respond(200,{'invite':'/start '+code})
+                    elif self.path=='/revoke' and admin and val('member')!=uid:
+                        who=val('member')
+                        db.execute('delete from member where uid=?',(who,))
+                        db.execute('delete from ticket where uid=?',(who,))
+                        db.execute('update sub set active=0 where uid=?',(who,))
+                    else:
+                        return self.respond(404,{})
+                    db.commit()
+                    return self.respond(200,{})
+            except (ValueError,TypeError,OverflowError):
+                self.respond(400,{'error':'Проверьте заполненные поля, суммы и адрес ссылки'})
+            except sqlite3.Error:
+                self.respond(503,{'error':'База временно занята'})
+    server=Server((cfg.get('web_host','127.0.0.1'),int(cfg.get('web_port',8787))),Handler)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    return server

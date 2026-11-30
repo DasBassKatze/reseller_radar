@@ -1,0 +1,132 @@
+"""Subscription search criteria and local vehicle catalog."""
+import json
+import math
+from repairs import cartext, compatible, phrase
+
+PLATFORMS = {
+    'avito.ru': ('Авито', 'https://www.avito.ru/rossiya/avtomobili'),
+    'drom.ru': ('Дром', 'https://auto.drom.ru/'),
+    'auto.ru': ('Авто.ру', 'https://auto.ru/cars/used/'),
+}
+# Country is the historical origin of the marque. Trim and restyling are not generations.
+CATALOG = {
+    'Германия': {
+        'Mercedes-Benz': {'C-Класс':'W202 W203 W204 W205 W206','E-Класс':'W210 W211 W212 W213 W214','S-Класс':'W220 W221 W222 W223','GLE':'W166 V167'},
+        'BMW': {'3 серия':'E36 E46 E90 F30 G20','5 серия':'E39 E60 F10 G30 G60','X3':'E83 F25 G01 G45','X5':'E53 E70 F15 G05'},
+        'Volkswagen':{'Golf':'IV V VI VII VIII','Passat':'B5 B6 B7 B8 B9','Tiguan':'I II III','Polo':'IV V VI'},
+        'Audi':{'A4':'B5 B6 B7 B8 B9','A6':'C5 C6 C7 C8','Q5':'I II III'},'Opel':{'Astra':'G H J K L','Vectra':'A B C'}},
+    'Япония': {'Toyota':{'Camry':'XV30 XV40 XV50 XV70 XV80','Corolla':'E120 E150 E170 E210','RAV4':'XA20 XA30 XA40 XA50'},'Nissan':{'Qashqai':'J10 J11 J12','X-Trail':'T30 T31 T32 T33'},'Mazda':{'3':'BK BL BM BP','6':'GG GH GJ'},'Honda':{'Civic':'VII VIII IX X XI','CR-V':'I II III IV V VI'},'Mitsubishi':{'Lancer':'IX X','Outlander':'I II III IV'},'Subaru':{'Forester':'SF SG SH SJ SK'},'Suzuki':{'Grand Vitara':'I II'},'Lexus':{'RX':'I II III IV V'}},
+    'США': {'Ford':{'Focus':'I II III IV','Mondeo':'I II III IV V','Kuga':'I II III','Explorer':'III IV V VI'},'Chevrolet':{'Cruze':'I II','Tahoe':'II III IV V'},'Jeep':{'Grand Cherokee':'ZJ WJ WK WK2 WL'},'Tesla':{'Model 3':'','Model Y':''},'Dodge':{'Journey':''}},
+    'Южная Корея': {'Kia':{'Rio':'I II III IV','Sportage':'I II III IV V','Ceed':'I II III'},'Hyundai':{'Solaris':'I II','Tucson':'I II III IV','Sonata':'V VI VII VIII'},'Genesis':{'G80':'I II'}},
+    'Россия': {'LADA':{'Granta':'I','Vesta':'I','Kalina':'I II','Priora':'I','Niva Legend':''},'УАЗ':{'Патриот':'','Хантер':''},'ГАЗ':{'Волга':''}},
+    'Франция': {'Renault':{'Logan':'I II III','Duster':'I II','Megane':'I II III IV'},'Peugeot':{'308':'I II III','408':''},'Citroen':{'C4':'I II III'}},
+    'Чехия': {'Skoda':{'Octavia':'I II III IV','Superb':'I II III IV','Rapid':'I II'}},
+    'Китай': {'Chery':{'Tiggo 7 Pro':'','Tiggo 8':''},'Geely':{'Coolray':'','Atlas':''},'Haval':{'Jolion':'','F7':'I II'},'Changan':{'CS55 Plus':''},'BYD':{'Song Plus':''},'Exeed':{'TXL':''}},
+    'Швеция': {'Volvo':{'XC90':'I II','XC60':'I II','S60':'I II III'},'Saab':{'9-3':'I II'}},
+    'Великобритания': {'Land Rover':{'Discovery':'I II III IV V','Range Rover':'I II III IV V'},'Jaguar':{'XF':'I II'},'MINI':{'Hatch':'R50 R56 F56'}},
+    'Италия': {'Fiat':{'Panda':'I II III'},'Alfa Romeo':{'Giulia':''}},
+    'Испания': {'SEAT':{'Leon':'I II III IV'}},
+}
+CITIES = {'Москва':[55.7558,37.6173],'Санкт-Петербург':[59.9343,30.3351],'Екатеринбург':[56.8389,60.6057],'Казань':[55.7961,49.1064],'Новосибирск':[55.0084,82.9357],'Краснодар':[45.0355,38.9753],'Нижний Новгород':[56.3269,44.0059],'Самара':[53.1959,50.1002],'Владивосток':[43.1155,131.8855]}
+def criteria(value):
+    if not isinstance(value,list) or len(value)>40:
+        raise ValueError('Не более 40 условий')
+    result=[]
+    for rule in value:
+        if not isinstance(rule,list) or len(rule)!=4 or any(not isinstance(v,str) or len(v)>64 for v in rule):
+            raise ValueError('Неверное условие')
+        country,brand,model,gen=[v.strip() for v in rule]
+        if (country and country not in CATALOG) or not (country or brand) or (model and not brand) or (gen and not model):
+            raise ValueError('Проверьте марку и модель')
+        if country and brand and brand not in CATALOG[country]:
+            raise ValueError('Марка не соответствует стране')
+        row=[country,brand,model,gen]
+        if row not in result:
+            result.append(row)
+    return result
+
+def select_car(title, rules):
+    if not rules:
+        return ('','','')
+    text=cartext(title)
+    for country,brand,model,gen in sorted(rules,key=lambda r:sum(bool(s) for s in r),reverse=True):
+        for make in ([brand] if brand else CATALOG[country]):
+            if not phrase(text,cartext(make)):
+                continue
+            if model and not phrase(text,cartext(model)):
+                continue
+            if gen and not compatible(text,(make,model,gen)):
+                continue
+            return make,model,gen
+    return None
+
+def point(lat,lon):
+    if lat is None or lon is None or lat=='' or lon=='':
+        raise ValueError('Нужны широта и долгота')
+    a,b=float(lat),float(lon)
+    if not (-90<=a<=90 and -180<=b<=180):
+        raise ValueError('Координаты вне диапазона')
+    return a,b
+
+def distance(a,b):
+    lat1,lon1,lat2,lon2=map(math.radians,(*a,*b))
+    v=math.sin((lat2-lat1)/2)**2+math.cos(lat1)*math.cos(lat2)*math.sin((lon2-lon1)/2)**2
+    return 12742*math.asin(math.sqrt(min(1,max(v,0))))
+
+def listing_point(page):
+    candidates=[(page.meta.get(a),page.meta.get(b)) for a,b in [('latitude','longitude'),('place:location:latitude','place:location:longitude')]]
+    for chunk in page.fields.get('jsonld',[]):
+        try:
+            root=json.loads(chunk)
+        except (ValueError,RecursionError):
+            continue
+        stack=root if isinstance(root,list) else [root]
+        while stack:
+            node=stack.pop()
+            if not isinstance(node,dict):
+                continue
+            if node.get('@type')=='GeoCoordinates' or ('latitude' in node and 'longitude' in node):
+                candidates.append((node.get('latitude'),node.get('longitude')))
+            for field in ('@graph','offers','itemOffered','geo','availableAtOrFrom','address','location','contentLocation'):
+                child=node.get(field)
+                if isinstance(child,dict):
+                    stack.append(child)
+                elif isinstance(child,list):
+                    stack.extend(child)
+    for pair in candidates:
+        try:
+            return point(*pair)
+        except (TypeError,ValueError):
+            continue
+    return None
+
+def searches(url, rules, platform):
+    """A saved regional URL takes priority over generated platform feeds."""
+    from urllib.parse import urlencode
+    from re import fullmatch
+    if url!=PLATFORMS[platform][1] or not rules:
+        return [url]
+    feeds=[]
+    for _,brand,model,_ in rules:
+        feed=url
+        if brand and platform=='avito.ru':
+            feed=url+'?'+urlencode({'q':(brand+' '+model).strip(),'s':104})
+        elif brand and fullmatch('[a-zA-Z0-9]+',brand):
+            prefix=brand.lower()+'/'
+            if model and fullmatch('[a-zA-Z0-9]+',model):
+                prefix+=model.lower()+'/'
+            feed=('https://auto.drom.ru/'+prefix if platform=='drom.ru' else 'https://auto.ru/cars/'+prefix+'used/')
+        if feed not in feeds:
+            feeds.append(feed)
+    return feeds
+
+
+def vehicle_title(page):
+    parts=[page.field('title') or page.meta.get('og:title','')]
+    for key in ('brand','model','vehiclegeneration','generation'):
+        val=page.meta.get(key)
+        if val:
+            parts.append(val)
+    if page.meta.get('model') and page.meta.get('vehiclegeneration'):
+        parts.append(page.meta['model']+' '+page.meta['vehiclegeneration'])
+    return ' '.join(parts)

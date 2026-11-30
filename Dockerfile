@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY radar.py repairs.py dashboard.py dashboard.html radar.css radar.js filters.py ./
+RUN useradd --uid 10001 --no-create-home radar && mkdir /data && chown radar:radar /data
+USER radar
+ENV RADAR_DATA=/data RADAR_WEB_HOST=0.0.0.0 PYTHONUNBUFFERED=1
+VOLUME ["/data"]
+EXPOSE 8787
+CMD ["python","/app/radar.py"]

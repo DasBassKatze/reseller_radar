@@ -1,0 +1,18 @@
+services:
+  radar:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    ports:
+      - "${RADAR_BIND:-127.0.0.1}:8787:8787"
+    environment:
+      RADAR_WEB_URL: "${RADAR_WEB_URL:-http://127.0.0.1:8787}"
+      RADAR_BRAVE_KEY: "${RADAR_BRAVE_KEY:-}"
+    volumes:
+      - radar_data:/data
+volumes:
+  radar_data:
