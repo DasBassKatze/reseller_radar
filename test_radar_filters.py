@@ -171,6 +171,30 @@ class RadarFiltersTest(unittest.TestCase):
                   '{"@type":"Car","offers":{"@type":"Offer","price":610000,"priceCurrency":"RUB"}}</script>')
         self.assertEqual(radar.listing_price(page),610000)
 
+    def test_year_price_and_profit_ranges(self):
+        row=(1,'перепродажа','Ford','https://auto.drom.ru',0,0,0,0)
+        page=radar.Page()
+        page.feed('<h1>Ford Focus</h1><meta itemprop="vehicleModelDate" content="2011">'
+                  '<meta itemprop="price" content="600000"><div itemprop="description">Хорошее состояние</div>')
+        limits={'year':[2011,2015],'buy':[600000,700000],'sale':[750000,850000],
+                'cost':[50000,100000],'profit':[100000,220000]}
+        state,card=radar.assess(page,row,self.db,('1','','',''),'',ranges=limits)
+        self.assertEqual(state,'review')
+        self.assertIn('50,000–200,000 ₽',card)
+        for key,bounds in [('year',[2012,None]),('buy',[600001,None]),('profit',[201000,None]),('profit',[None,49999])]:
+            self.assertEqual(radar.assess(page,row,self.db,('1','','',''),'',ranges={**limits,key:bounds})[0],'skip')
+        self.assertEqual(radar.assess(page,row,self.db,('1','','',''),'',ranges={**limits,'profit':[50000,200000]})[0],'ok')
+        self.assertEqual(radar.assess(page,row,self.db,('1','','',''),'',ranges={'sale':[750000,None],'cost':[None,50000]})[0],'ok')
+
+    def test_selected_photos_use_only_the_marketplace_image_hosts(self):
+        page=radar.Page('https://auto.drom.ru/moscow/ford/focus/191538793.html')
+        page.feed('<div data-ftid="bulletin-price">1,25 млн ₽</div>'
+                  '<meta property="og:image" content="https://invalid.example/photo.jpg">'
+                  '<a data-ga-stats-name="gallery-thumbnail" href="https://s12.auto.drom.ru/photo/v2/a/gen1200.jpg"></a>'
+                  '<script type="application/ld+json">{"@type":"Car","image":{"url":"https://s12.auto.drom.ru/photo/v2/a/gen600.jpg"}}</script>')
+        self.assertEqual(radar.listing_price(page),1250000)
+        self.assertEqual(radar.listing_photos(page),['https://s12.auto.drom.ru/photo/v2/a/gen1200.jpg'])
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

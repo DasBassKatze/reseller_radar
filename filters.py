@@ -4,6 +4,7 @@ import json
 import re
 import math
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 from repairs import cartext, compatible, phrase
 
 PLATFORMS = {
@@ -13,6 +14,57 @@ PLATFORMS = {
     'farpost.ru': ('FarPost', 'https://www.farpost.ru/auto/sale/'),
     'youla.ru': ('Юла', 'https://youla.ru/all/auto'),
 }
+PHOTO_HOSTS = {
+    'avito.ru': ('avito.st',),
+    'drom.ru': ('auto.drom.ru', 'dromstatic.ru'),
+    'auto.ru': ('avatars.mds.yandex.net', 'autoru.ru'),
+    'farpost.ru': ('crcdn.pro', 'farpost.ru'),
+    'youla.ru': ('youla.io', 'youla.ru'),
+}
+PHOTO_CSP = ' '.join(sorted({source for domains in PHOTO_HOSTS.values() for domain in domains
+                             for source in (f'https://{domain}', f'https://*.{domain}')}))
+
+
+def listing_photos(page):
+    candidates = list(page.photos)
+    for node in listing_entities(page):
+        if node.get('@type') in ('Car', 'Vehicle', 'Product', 'ProductGroup'):
+            images = node.get('image')
+            candidates.extend(images if isinstance(images, list) else [images])
+    candidates.extend(page.fields.get('preview_image', []))
+    result = []
+    seen = set()
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            candidate = candidate.get('contentUrl') or candidate.get('url')
+        if (not isinstance(candidate, str) or not candidate or len(candidate) > 2048
+                or any(c.isspace() or c == '\\' or ord(c) < 32 for c in candidate)):
+            continue
+        try:
+            url = urljoin(page.url, candidate)
+            parsed = urlsplit(url)
+            host = parsed.hostname or ''
+            if parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port not in (443, None):
+                continue
+        except ValueError:
+            continue
+        if not any(host == domain or host.endswith('.'+domain) for domain in PHOTO_HOSTS.get(page.domain, ())):
+            continue
+        if page.domain == 'drom.ru' and parsed.path.startswith('/photo/v2/'):
+            key = parsed.path.rsplit('/',1)[0]
+        elif page.domain == 'youla.ru':
+            key = parsed.path.rsplit('/',1)[-1]
+        else:
+            key = host + parsed.path
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(url)
+        if len(result) == 10:
+            break
+    return result
+
+
 # Country is the historical origin of the marque. Trim and restyling are not generations.
 CATALOG = {
     'Германия': {
@@ -194,6 +246,55 @@ def searches(url, rules, platform):
         if feed not in feeds:
             feeds.append(feed)
     return feeds
+
+
+RANGE_LABELS = {
+    'year': 'Год выпуска', 'buy': 'Цена покупки', 'sale': 'Цена продажи',
+    'cost': 'Дополнительные затраты', 'profit': 'Прибыль',
+}
+
+
+def parse_ranges(values):
+    if not isinstance(values, dict) or set(values) - RANGE_LABELS.keys():
+        raise ValueError('Некорректный диапазон')
+    result = {}
+    for key, bounds in values.items():
+        label = RANGE_LABELS[key]
+        if not isinstance(bounds, list) or len(bounds) != 2:
+            raise ValueError(f'{label} — нужны две границы.')
+        numbers = []
+        for value in bounds:
+            if value is None or value == '':
+                numbers.append(None)
+                continue
+            if type(value) not in (int, str) or not re.fullmatch(r'-?[0-9]{1,13}', str(value)):
+                raise ValueError(f'{label} — укажи целое число.')
+            minimum, maximum = {'year': (1885, 2100), 'buy': (1, 10**12), 'sale': (1, 10**12),
+                                'profit': (-10**12, 10**12)}.get(key, (0, 10**12))
+            number = int(value)
+            if not minimum <= number <= maximum:
+                raise ValueError(f'{label} — значение вне допустимых границ.')
+            numbers.append(number)
+        lo, hi = numbers
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError(f'{label} — «от» больше «до».')
+        if lo is not None or hi is not None:
+            result[key] = numbers
+    return result
+
+
+def listing_year(page):
+    def year(text):
+        values = set(re.findall(r'(?<![0-9])(?:18[89][0-9]|19[0-9]{2}|20[0-9]{2}|2100)(?![0-9])', str(text)))
+        return int(values.pop()) if len(values) == 1 else None
+    for key in ('vehiclemodeldate', 'productiondate', 'modelyear'):
+        if value := year(page.meta.get(key, '') or page.field(key)):
+            return value
+    for node in listing_entities(page):
+        for key in ('vehicleModelDate', 'productionDate', 'modelYear'):
+            if value := year(node.get(key, '')):
+                return value
+    return year(page.field('title')) or year(page.meta.get('og:title', ''))
 
 
 def vehicle_title(page):

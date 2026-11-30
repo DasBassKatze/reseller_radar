@@ -6,7 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
-from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_point, select_car, searches, vehicle_title
+from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
 import json
 import logging
 import logging.handlers
@@ -87,15 +87,23 @@ class Page(HTMLParser):
         self.url = url
         self.domain = site(url) if url else ""
         self.unavailable = False
+        self.photos = []
         self.links, self.meta, self.fields, self.stack = [], {}, {}, []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "a" and a.get("href"):
             self.links.append(a["href"])
+            if self.domain == "drom.ru" and a.get("data-ga-stats-name") == "gallery-thumbnail":
+                self.photos.append(a["href"])
         prop = a.get("itemprop") or a.get("property") or a.get("name")
         if prop and a.get("content"):
             self.meta[prop.lower()] = a["content"]
+            if prop in ("og:image", "og:image:secure_url", "twitter:image"):
+                # Gallery and schema images can be larger than the social preview.
+                self.fields.setdefault("preview_image", []).append(a["content"])
+            if prop in ("image", "contentUrl"):
+                self.photos.append(a["content"])
             if a.get("itemprop") == "description":
                 self.meta["description:full"] = a["content"]
         if "data-map-lat" in a and "data-map-lon" in a:
@@ -106,13 +114,20 @@ class Page(HTMLParser):
             key = prop.lower()
         if prop == "description" or any(x in marker for x in ["item-view/item-description", "bulletin-description", "cardescription__text", "cardescriptionhtml"]):
             key = "description"
-        if prop == "price" or marker in ("bulletin-price","item-view/item-price","item-view/item-price-value","cardprice__price"):
+        if tag == "img" and (prop == "image" or marker in ("image-frame/image", "gallery/image")):
+            self.photos.append(a.get("data-src") or a.get("src"))
+        price_markers = {"bulletin-price","item-view/item-price","item-view/item-price-value","cardprice__price"}
+        if prop == "price" or price_markers.intersection(marker.split()):
             key = "price"
+            if a.get("data-price") or a.get("value"):
+                self.meta["visible:price"] = a.get("data-price") or a.get("value")
         if prop == "addressLocality" or (self.domain == "drom.ru" and marker == "city"):
             key = "city"
         if self.domain == "farpost.ru":
             if a.get("data-field") in ("text", "hasDocuments"):
                 key = "description" if a["data-field"] == "text" else "documents"
+            if a.get("data-field") == "year":
+                key = "modelyear"
             if a.get("data-bulletin-price"):
                 self.meta["price"] = a["data-bulletin-price"]
         if tag == "script" and self.domain == "youla.ru":
@@ -165,10 +180,12 @@ class Page(HTMLParser):
                 if isinstance(product.get(external),str):
                     self.fields[internal] = [product[external]]
             amount = product.get("discountedPrice")
-            if type(amount) is not int:
+            if type(amount) is not int or amount <= 0:
                 amount = product.get("price")
             if type(amount) is int and 0 <= amount <= 10**14:
                 self.meta["price"] = f"{amount // 100}.{amount % 100:02d}"
+            if isinstance(product.get("images"),list):
+                self.photos.extend(product["images"])
             location = product.get("location")
             if isinstance(location,dict):
                 for key in ("latitude","longitude"):
@@ -246,16 +263,44 @@ def links(page, url):
 
 
 def listing_price(page):
-    offers = [item.get("price") for item in listing_entities(page)
-              if item.get("@type") in ("Offer", "https://schema.org/Offer")
-              and item.get("priceCurrency", "RUB") in ("RUB", "RUR")]
-    for value in (page.meta.get("product:price:amount"), page.meta.get("price"), page.field("price"), *offers):
+    def amount(value):
         if not isinstance(value, (str, int, float)):
+            return 0
+        text = str(value).strip()
+        match = re.fullmatch(r"([0-9][0-9\s]*(?:[.,][0-9]{3})+)(\s*(?:₽|руб(?:лей|ля)?\.?|RUB|RUR))", text, re.I)
+        if match:
+            text = match[1].replace(".", "").replace(",", "") + match[2]
+        match = re.fullmatch(r"([0-9\s]+)(?:[.,]([0-9]{1,2}))?\s*(тыс\.?|млн\.?)?\s*(?:₽|руб(?:лей|ля)?\.?|RUB|RUR)?",
+                             text, re.I)
+        if not match:
+            return 0
+        digits = "".join(match[1].split())
+        if not digits or len(digits) > 12:
+            return 0
+        unit = (match[3] or "").lower().rstrip(".")
+        scale = {"тыс": 1000, "млн": 1000000}.get(unit, 1)
+        kopecks = int((match[2] or "").ljust(2, "0"))
+        price = int(digits) * scale + kopecks * scale // 100
+        return price if price <= 10**12 else 0
+
+    # Prefer the price of an offer linked to the current listing when there is more than one offer.
+    offers, matching = set(), set()
+    for item in listing_entities(page):
+        if item.get("@type") not in ("Offer", "https://schema.org/Offer") or item.get("priceCurrency", "RUB") not in ("RUB", "RUR"):
             continue
-        match = re.fullmatch(r"([0-9\s]+)(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|RUB)?", str(value).strip(), re.I)
-        digits = "".join(match[1].split()) if match else ""
-        if 0 < len(digits) <= 12 and int(digits):
-            return int(digits)
+        price = amount(item.get("price"))
+        if not price:
+            continue
+        offers.add(price)
+        url = item.get("url")
+        if isinstance(url, str) and page.url and url.split("?")[0].rstrip("/") == page.url.split("?")[0].rstrip("/"):
+            matching.add(price)
+    structured = matching or offers
+    schema_price = next(iter(structured)) if len(structured) == 1 else 0
+    for value in (page.meta.get("product:price:amount"), page.meta.get("visible:price"),
+                  page.meta.get("price"), schema_price, page.field("price")):
+        if price := amount(value):
+            return price
     return 0
 
 
@@ -276,16 +321,30 @@ def seller_description(page):
     return page.field("description") or page.meta.get("description:full", "")
 
 
-def assess(page, subscription, db, vehicle, key):
+def assess(page, subscription, db, vehicle, key, *, ranges=None):
     _, mode, name, _, cap, target, costs, minimum = subscription
+    if ranges is None:
+        ranges = {'buy': [None, cap or None], 'sale': [target or None, target or None], 'cost': [costs, costs]}
+        if mode == "перепродажа":
+            ranges['profit'] = [minimum, None]
     if page.unavailable:
         return "skip", "Объявление снято или продано."
     title = page.field("title") or page.meta.get("og:title", "")
     if not title or re.search("captcha|капча|доступ ограничен|проверка браузера", title, re.I):
         raise ValueError("Карточка недоступна")
     price = listing_price(page)
-    if cap and price > cap:
-        return "skip", f"Цена выше установленного лимита ({cap:,} ₽)."
+    buy_low, buy_high = ranges.get('buy', (None, None))
+    if price and buy_low is not None and price < buy_low:
+        return "skip", f"Цена покупки ниже нижней границы ({buy_low:,} ₽)."
+    if price and buy_high is not None and price > buy_high:
+        return "skip", f"Цена выше установленного лимита ({buy_high:,} ₽)."
+    year_low, year_high = ranges.get('year', (None, None))
+    if year_low is not None or year_high is not None:
+        year = listing_year(page)
+        if year is None:
+            return "incomplete", "Год выпуска не прочитан. Фильтр по году не проверен."
+        if (year_low is not None and year < year_low) or (year_high is not None and year > year_high):
+            return "skip", f"Год выпуска {year} вне заданного диапазона."
     desc = seller_description(page)
     reasons = flags(title + ". " + page.field("documents") + ". " + (desc or page.meta.get("og:description", "")))
     if reasons:
@@ -299,20 +358,55 @@ def assess(page, subscription, db, vehicle, key):
     if uncertain:
         missing.append("неполная оценка вложений")
     note = "\n"+analysis
-    if target and price:
-        margin = target - price - costs - parts_cost
-        if mode == "перепродажа" and margin < minimum:
-            return "skip", f"Расчётная прибыль {margin:,} ₽ ниже заданного минимума ({minimum:,} ₽)."
-        note += f"\nРасчёт по твоему ориентиру: {target:,} − {price:,} − {costs:,} − {parts_cost:,} = {margin:,} ₽"
-        basis = price + costs + parts_cost
-        roi = 100 * margin / basis
-        band = "убыток" if margin < 0 else "до 50 тыс. ₽" if margin < 50000 else "50–149 тыс. ₽" if margin < 150000 else "от 150 тыс. ₽"
-        rating = "убыточно" if roi < 0 else "низкая доходность" if roi < 10 else "выгодно" if roi < 20 else "очень выгодно"
-        if missing:
-            note += f"\nПрибыль до неучтённых затрат: {margin:,} ₽ ({roi:.1f}%). Категория и выгодность: недостаточно данных."
+    sale_low, sale_high = ranges.get('sale', (None, None))
+    cost_low, cost_high = ranges.get('cost', (None, None))
+    profit_low, profit_high = ranges.get('profit', (None, None))
+    if (sale_low or sale_high) and price:
+        sale_low, sale_high = sale_low or sale_high, sale_high or sale_low
+        cost_low = cost_low if cost_low is not None else (cost_high or 0)
+        cost_high = cost_high if cost_high is not None else cost_low
+        spent_low, spent_high = price + parts_cost + cost_low, price + parts_cost + cost_high
+        gain_low, gain_high = sale_low - spent_high, sale_high - spent_low
+
+        def rubles(lo, hi):
+            return f"{lo:,} ₽" if lo == hi else f"{lo:,}–{hi:,} ₽"
+
+        gain = rubles(gain_low, gain_high)
+        if profit_low is not None and gain_high < profit_low:
+            return "skip", f"Расчётная прибыль {gain} ниже заданного минимума ({profit_low:,} ₽)."
+        if profit_high is not None and gain_low > profit_high and not uncertain:
+            return "skip", f"Расчётная прибыль {gain} выше верхней границы ({profit_high:,} ₽)."
+        if ((profit_low is not None and gain_low < profit_low) or
+                (profit_high is not None and gain_high > profit_high)):
+            missing.append("в рамки прибыли попадает только часть сценариев" if not uncertain
+                           else "прибыль зависит от неучтённых затрат")
+        note += f"\nОриентир продажи: {rubles(sale_low,sale_high)}. Доп. затраты: {rubles(cost_low,cost_high)}. Запчасти: {parts_cost:,} ₽."
+        roi_low, roi_high = 100 * gain_low / spent_high, 100 * gain_high / spent_low
+        roi_range = f"{roi_low:.1f}%" if roi_low == roi_high else f"{roi_low:.1f}–{roi_high:.1f}%"
+
+        def rating(roi):
+            return "убыточно" if roi < 0 else "низкая доходность" if roi < 10 else "выгодно" if roi < 20 else "очень выгодно"
+
+        def profit_band(gain):
+            if gain < 0:
+                return "убыток"
+            if gain < 50_000:
+                return "до 50 тыс. ₽"
+            if gain < 150_000:
+                return "50–149 тыс. ₽"
+            return "от 150 тыс. ₽"
+
+        if uncertain:
+            note += f"\nПрибыль до неучтённых затрат: {gain} ({roi_range})."
         else:
-            note += f"\nТеоретическая прибыль: {margin:,} ₽ · категория: {band}\nДоходность: {roi:.1f}% · {rating} (оценка по заданным расходам)"
+            low_rating, high_rating = rating(roi_low), rating(roi_high)
+            ratings = low_rating if low_rating == high_rating else f"{low_rating} / {high_rating}"
+            band_low, band_high = profit_band(gain_low), profit_band(gain_high)
+            band = band_low if band_low == band_high else f"{band_low} / {band_high}"
+            note += f"\nТеоретическая прибыль: {gain} · категория: {band}\nДоходность: {roi_range} · {ratings} (оценка по заданным расходам)"
     else:
+        if profit_low is not None or profit_high is not None:
+            missing.append("прибыль не удалось проверить")
         note += "\nТеоретическая прибыль и выгодность: недостаточно данных о цене покупки или продажи."
     card = f"{name} · {title[:180]}\n" + (f"{price:,} ₽" if price else "Цена неизвестна") + note
     if missing:
@@ -338,7 +432,7 @@ def initialize(db):
             if field not in {r[1] for r in db.execute("pragma table_info(sub)")}:
                 db.execute(f"alter table sub add column {field} text default ''")
         columns={r[1] for r in db.execute("pragma table_info(sub)")}
-        for field,definition in {"rules":"text default '[]'", "minutes":"integer default 45","lat":"real","lon":"real","radius":"real default 0","revision":"integer default 0","source_urls":"text default '{}'"}.items():
+        for field,definition in {"rules":"text default '[]'", "minutes":"integer default 45","lat":"real","lon":"real","radius":"real default 0","revision":"integer default 0","source_urls":"text default '{}'","ranges":"text"}.items():
             if field not in columns:
                 db.execute(f"alter table sub add column {field} {definition}")
         if "minutes" not in columns:
@@ -348,7 +442,8 @@ def initialize(db):
         item_columns = {r[1] for r in db.execute("pragma table_info(item)")}
         for field, definition in (("price","integer default 0"),("vin","text default ''"),
                                   ("checked","real default 0"),("price_notice","integer default 0"),
-                                  ("title","text default ''"),("description","text default ''")):
+                                  ("title","text default ''"),("description","text default ''"),
+                                  ("photos","text default '[]'"),("year","integer")):
             if field not in item_columns:
                 db.execute(f"alter table item add column {field} {definition}")
         db.executescript("""
@@ -383,12 +478,13 @@ def redeem(db,kind,token):
     return row
 
 
-def save_observation(db, sid, link, revision, state, card, price, vin, now, *, title="", description=""):
+def save_observation(db, sid, link, revision, state, card, price, vin, now, *, title="", description="", photos=(), year=None):
     with db:
         if not db.in_transaction:
             db.execute("begin immediate")
         if not db.execute("select 1 from sub where id=? and active=1 and revision=?", (sid,revision)).fetchone():
             return
+        photos_json = json.dumps(photos)
         previous = db.execute("select rowid,state,price,price_notice,sent from item where sid=? and url=?", (sid,link)).fetchone()
         if previous:
             item_id, old_state, old_price, notice, sent = previous
@@ -403,12 +499,13 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now, *, t
                 notice = 0
             db.execute("""update item set state=?,card=?,price=?,vin=coalesce(nullif(?,''),vin),checked=?,
                           title=coalesce(nullif(?,''),title),description=coalesce(nullif(?,''),description),
+                          photos=coalesce(nullif(?,'[]'),photos),year=coalesce(?,year),
                           price_notice=?,sent=?,retry=case when ? then 0 else retry end where rowid=?""",
-                       (state,card,price or old_price,vin,now,title,description,notice,sent,requeue,item_id))
+                       (state,card,price or old_price,vin,now,title,description,photos_json,year,notice,sent,requeue,item_id))
         else:
             old_price = 0
-            item_id = db.execute("insert into item(sid,url,state,card,price,vin,checked,title,description) values(?,?,?,?,?,?,?,?,?)",
-                                 (sid,link,state,card,price,vin,now,title,description)).lastrowid
+            item_id = db.execute("insert into item(sid,url,state,card,price,vin,checked,title,description,photos,year) values(?,?,?,?,?,?,?,?,?,?,?)",
+                                 (sid,link,state,card,price,vin,now,title,description,photos_json,year)).lastrowid
         if price and price != old_price:
             db.execute("insert into price_history values(?,?,?)",(item_id,price,now))
 
@@ -430,7 +527,7 @@ def retry_time(headers, now):
 
 
 def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
-    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls from sub where id=?",(row[0],)).fetchone()
+    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls,ranges from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
         return "Подборка изменилась"
     rules = json.loads(vehicle[4])
@@ -467,6 +564,7 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
 
 def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     sid = row[0]
+    ranges = json.loads(vehicle[10]) if vehicle[10] is not None else None
     started=time.monotonic()
     pages=[]
     feed_errors=[]
@@ -523,7 +621,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                     card = f"Расстояние{basis} {km:.1f} км превышает радиус {vehicle[7]:g} км."
                 else:
                     profile = (vehicle[0], *car) if rules else vehicle[:4]
-                    state, card = assess(page,row,db,profile,key)
+                    state, card = assess(page,row,db,profile,key,ranges=ranges)
                     if km is not None and card:
                         basis = "примерно, по центру города" if approximate else "по прямой"
                         card += f"\nДо точки поиска: {km:.1f} км ({basis})."
@@ -536,7 +634,8 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                 break
             continue
         save_observation(db,sid,link,vehicle[8],state,card,listing_price(page),vehicle_vin(page),time.time(),
-                         title=display_title[:300], description=seller_description(page)[:12000])
+                         title=display_title[:300], description=seller_description(page)[:12000],
+                         photos=listing_photos(page), year=listing_year(page))
         count += 1
         scan_log.debug("Карточка обработана id=%s domain=%s status=%s", sid, platform, state)
     scan_log.info("Площадка проверена id=%s domain=%s examined=%s listing_errors=%s feed_errors=%s elapsed_ms=%d",

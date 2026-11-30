@@ -128,3 +128,14 @@ fieldset>.field-error{margin-top:8px}
 .pagination{justify-content:center;margin-top:18px}
 .badge.skip{background:#e8edeb;color:#485956;--status:#697a75}
 @media(max-width:700px){.listing-filters select{max-width:none}}
+
+.range-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.range-pair{background:#fff;margin:0;padding:10px}
+.range-pair legend{font-size:14px}
+.range-inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+@media(max-width:700px){.range-grid{grid-template-columns:1fr}}
+
+.listing-gallery{margin:12px 0}
+.listing-gallery>a{display:block;width:min(100%,520px)}
+.listing-gallery img{display:block;width:100%;aspect-ratio:16/10;object-fit:contain;background:#eef2ef;border-radius:8px}
+.gallery-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}

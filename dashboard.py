@@ -8,7 +8,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from filters import CATALOG, CITIES, GENERATIONS, PLATFORMS, POPULAR, criteria, point
+from filters import CATALOG, CITIES, GENERATIONS, PHOTO_CSP, PLATFORMS, POPULAR, criteria, parse_ranges, point
 from repairs import PARTS, QUAL, cartext
 
 web_log = logging.getLogger("radar.web")
@@ -43,11 +43,12 @@ def listing_page(db, uid, query, site):
     pages = max(1, (count+page_size-1)//page_size)
     page = max(1, min(int(value('page') or 1), pages))
     records = db.execute(f"""select item.rowid as item_id,item.url,({status}) as state,item.title,item.description,
-                                   item.price,item.card,item.checked,sub.name,listing_source(item.url) as platform"""
+                                   item.price,item.card,item.checked,item.photos,item.year,sub.name,listing_source(item.url) as platform"""
                          +where+' order by item.rowid desc limit ? offset ?',
                          (*params,page_size,(page-1)*page_size))
     listings = [dict(record) for record in records]
     for listing in listings:
+        listing['photos'] = json.loads(listing['photos'] or '[]')
         listing['history'] = [list(row) for row in db.execute(
             'select price,observed from price_history where item_id=? order by observed desc,rowid desc limit 10',
             (listing.pop('item_id'),))]
@@ -108,7 +109,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
             self.send_header('Cache-Control','no-store')
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Referrer-Policy','no-referrer')
-            self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Security-Policy',f"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' {PHOTO_CSP}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             if origin.scheme=='https':
                 self.send_header('Strict-Transport-Security','max-age=31536000')
             if cookie is not None:
@@ -236,17 +237,28 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         if not 0<=radius<=20040:
                             raise ValueError('Недопустимый радиус')
                         lat,lon=point(args.get('lat'),args.get('lon')) if radius else (None,None)
-                        sums=[number(k) for k in ('cap','target','costs','minimum')]
+                        try:
+                            ranges = parse_ranges(args['ranges']) if 'ranges' in args else None
+                        except ValueError as exc:
+                            return self.respond(400, {'error': str(exc)})
+                        if ranges is None:
+                            sums = [number(k) for k in ('cap','target','costs','minimum')]
+                        else:
+                            buy = ranges.get('buy', (None, None))
+                            sale = ranges.get('sale', (None, None))
+                            costs = ranges.get('cost', (None, None))
+                            profit = ranges.get('profit', (None, None))
+                            sums = [buy[1] or 0, sale[0] or sale[1] or 0, costs[0] if costs[0] is not None else costs[1] or 0, profit[0] or 0]
                         car=[cartext(val(k)) for k in ('brand','model','gen')]
-                        if not name or mode not in ('интерес','перепродажа') or (mode=='перепродажа' and not sums[1]) or (any(car) and not all(car)):
+                        if not name or mode not in ('интерес','перепродажа') or (mode=='перепродажа' and not sums[1]) or (ranges is not None and 'profit' in ranges and not sums[1]) or (any(car) and not all(car)):
                             raise ValueError('Проверьте название, цену продажи и комплект полей автомобиля')
-                        params=(name,mode,primary_url,*sums,*car,minutes,rules,lat,lon,radius,json.dumps(sources,ensure_ascii=False))
+                        params=(name,mode,primary_url,*sums,*car,minutes,rules,lat,lon,radius,json.dumps(sources,ensure_ascii=False),None if ranges is None else json.dumps(ranges))
                         if val('id'):
-                            updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,source_urls=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
+                            updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,source_urls=?,ranges=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
                             if not updated.rowcount:
                                 return self.respond(404,{'error':'Подборка не найдена'})
                         else:
-                            db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,source_urls,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
+                            db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,source_urls,ranges,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
                     elif self.path=='/toggle':
                         db.execute('update sub set active=1-active,due=0,revision=revision+1 where uid=? and id=?',(uid,number('id')))
                     elif self.path=='/quote':
