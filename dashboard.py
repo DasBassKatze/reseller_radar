@@ -42,12 +42,12 @@ def start_web(cfg,connect,site,issue,redeem,digest):
             is_html=isinstance(data,bytes)
             body=data if is_html else json.dumps(data,ensure_ascii=False).encode()
             self.send_response(status)
-            self.send_header('Content-Type',(mime or ('text/html' if is_html else 'application/json'))+'; charset=utf-8')
+            self.send_header('Content-Type',mime if mime=='image/webp' else (mime or ('text/html' if is_html else 'application/json'))+'; charset=utf-8')
             self.send_header('Content-Length',str(len(body)))
             self.send_header('Cache-Control','no-store')
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Referrer-Policy','no-referrer')
-            self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             if origin.scheme=='https':
                 self.send_header('Strict-Transport-Security','max-age=31536000')
             if cookie is not None:
@@ -66,7 +66,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                 return self.respond(403,{'error':'Недопустимый адрес кабинета'})
             if self.path=='/' and not post:
                 return self.respond(200,Path(__file__).with_name('dashboard.html').read_bytes())
-            assets={'/radar.js':'application/javascript','/radar.css':'text/css'}
+            assets={'/garage.webp':'image/webp','/radar.js':'application/javascript','/radar.css':'text/css'}
             if not post and self.path in assets:
                 return self.respond(200,Path(__file__).with_name(self.path[1:]).read_bytes(),mime=assets[self.path])
             try:
