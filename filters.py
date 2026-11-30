@@ -1,5 +1,7 @@
 """Subscription search criteria and local vehicle catalog."""
+import gzip
 import json
+import re
 import math
 from pathlib import Path
 from repairs import cartext, compatible, phrase
@@ -37,7 +39,15 @@ for country, brand, popular, models in json.loads(Path(__file__).with_name('car_
     existing = CATALOG.setdefault(country, {}).setdefault(brand, {})
     for model in models:
         existing.setdefault(model, '')
-CITIES = {'Москва':[55.7558,37.6173],'Санкт-Петербург':[59.9343,30.3351],'Екатеринбург':[56.8389,60.6057],'Казань':[55.7961,49.1064],'Новосибирск':[55.0084,82.9357],'Краснодар':[45.0355,38.9753],'Нижний Новгород':[56.3269,44.0059],'Самара':[53.1959,50.1002],'Владивосток':[43.1155,131.8855]}
+def load_catalog(name):
+    with gzip.open(Path(__file__).with_name(name), 'rt', encoding='utf-8') as source:
+        return json.load(source)
+
+
+CITIES = load_catalog('city_catalog.json.gz')
+GENERATIONS = load_catalog('vehicle_generations.json.gz')
+
+
 def criteria(value):
     if not isinstance(value,list) or len(value)>40:
         raise ValueError('Не более 40 условий')
@@ -50,10 +60,28 @@ def criteria(value):
             raise ValueError('Проверьте марку и модель')
         if country and brand and brand not in CATALOG[country]:
             raise ValueError('Марка не соответствует стране')
+        if gen.startswith('@') and not any(entry[0] == gen for entry in GENERATIONS.get(brand, {}).get(model, [])):
+            raise ValueError('Поколение не соответствует модели')
         row=[country,brand,model,gen]
         if row not in result:
             result.append(row)
     return result
+
+def catalogue_generation(text, make, model):
+    entries = GENERATIONS.get(make, {}).get(model, [])
+    years = {int(value) for value in re.findall(r'(?<!\d)(?:18[89]\d|19\d{2}|20[0-3]\d)(?!\d)', text)}
+    has_year = len(years) == 1
+    if has_year:
+        year = next(iter(years))
+        entries = [entry for entry in entries if entry[2] <= year and (not entry[3] or year <= entry[3])]
+    explicit = [entry for entry in entries if entry[4] and compatible(text, (make, model, entry[4]))]
+    if explicit:
+        longest = max(len(entry[4]) for entry in explicit)
+        entries = [entry for entry in explicit if len(entry[4]) == longest]
+    elif not has_year:
+        return None
+    return entries[0] if len(entries) == 1 else None
+
 
 def select_car(title, rules):
     if not rules:
@@ -64,6 +92,11 @@ def select_car(title, rules):
             if not phrase(text,cartext(make)):
                 continue
             if model and not phrase(text,cartext(model)):
+                continue
+            if gen.startswith('@'):
+                entry = catalogue_generation(text, make, model)
+                if entry and gen == entry[0]:
+                    return make, model, entry[4]
                 continue
             if gen and not compatible(text,(make,model,gen)):
                 continue
@@ -133,7 +166,7 @@ def searches(url, rules, platform):
 
 def vehicle_title(page):
     parts=[page.field('title') or page.meta.get('og:title','')]
-    for key in ('brand','model','vehiclegeneration','generation'):
+    for key in ('brand','model','vehiclegeneration','generation','vehiclemodeldate','productiondate'):
         val=page.meta.get(key)
         if val:
             parts.append(val)

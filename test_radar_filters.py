@@ -98,6 +98,15 @@ class RadarFiltersTest(unittest.TestCase):
         row=(1,'интерес','Honda',url,0,0,0,0)
         self.assertEqual(radar.assess(page,row,self.db,('1','','',''),'')[0],'risk')
 
+    def test_generation_cards_filter_by_year_or_explicit_series(self):
+        rules=criteria([['','Ford','Explorer','@2010-2015'],['','Ford','Explorer','@2005-2010']])
+        self.assertEqual(select_car('Ford Explorer, 2012',rules),('Ford','Explorer','V'))
+        self.assertEqual(select_car('Ford Explorer IV, 2010',rules),('Ford','Explorer','IV'))
+        self.assertIsNone(select_car('Ford Explorer, 2010',rules))
+        self.assertIsNone(select_car('Ford Explorer V Рестайлинг, 2016',rules))
+        with self.assertRaises(ValueError):
+            criteria([['','Ford','Explorer','@1990-1995']])
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

@@ -7,7 +7,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from filters import CATALOG, CITIES, PLATFORMS, POPULAR, criteria, point
+from filters import CATALOG, CITIES, GENERATIONS, PLATFORMS, POPULAR, criteria, point
 from repairs import PARTS, QUAL, cartext
 
 def start_web(cfg,connect,site,issue,redeem,digest):
@@ -121,7 +121,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                                 (report.pop('item_id'),))]
                             vin=report.pop('vin')
                             report['vehicle']=digest(uid+':'+vin) if vin else ''
-                        return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
+                        return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,generations=GENERATIONS,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
                             subs=rows('select * from sub where uid=? order by id desc'),
                             items=reports,
                             quotes=rows('select rowid as id,* from quote where uid=? order by created desc'),

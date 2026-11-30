@@ -72,61 +72,207 @@ function report(){
  }
  return '<div class="stats">'+totals+'</div><div class="feed-head"><h2>Лента объявлений</h2>'+filters+'</div>'+body;
 }
-function vehicleRow(rule=['','','','']){
+const searchText=value=>String(value).toLocaleLowerCase('ru').replaceAll('ё','е').trim();
+const catalogueSort=(a,b)=>a.localeCompare(b,'ru',{numeric:true});
+
+function picker(input, choices, select, {multiple=false, cards=false}={}){
+ const root=document.createElement('div');
+ const toggle=document.createElement('button');
+ const panel=document.createElement('div');
+ const list=document.createElement('div');
+ root.className='picker';
+ toggle.type='button';toggle.className='picker-toggle';toggle.tabIndex=-1;
+ toggle.setAttribute('aria-label','Открыть список');
+ panel.className='picker-panel'+(cards?' generation-panel':'');panel.hidden=true;
+ list.className='picker-list';list.id=input.id+'-list';list.setAttribute('role','listbox');
+ if(multiple)list.setAttribute('aria-multiselectable','true');
+ input.setAttribute('role','combobox');input.setAttribute('aria-controls',list.id);
+ input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-expanded','false');
+ input.before(root);root.append(input,toggle,panel);panel.append(list);
+ let shown=[], highlighted=-1;
+
+ function close(){
+   panel.hidden=true;
+   input.setAttribute('aria-expanded','false');
+   input.removeAttribute('aria-activedescendant');
+ }
+ function highlight(index){
+   highlighted=index;
+   [...list.children].forEach((option,i)=>option.classList.toggle('highlighted',i===index));
+   const option=list.children[index];
+   if(option){
+     input.setAttribute('aria-activedescendant',option.id);
+     option.scrollIntoView({block:'nearest'});
+   }
+ }
+ function render(query=''){
+   if(input.disabled){close();return}
+   const words=searchText(query).split(/\s+/).filter(Boolean);
+   shown=choices().filter(option=>{
+     const label=searchText(option.label+' '+(option.detail||''));
+     return words.every(word=>label.includes(word));
+   });
+   list.replaceChildren();
+   input.removeAttribute('aria-activedescendant');highlighted=-1;
+   shown.forEach((entry,i)=>{
+     const option=document.createElement('div');
+     option.className='picker-option';
+     option.id=list.id+'-'+i;option.dataset.option=i;option.setAttribute('role','option');
+     option.setAttribute('aria-selected',String(Boolean(entry.selected)));
+     const text=document.createElement('span');text.textContent=entry.label;option.append(text);
+     if(entry.detail){const detail=document.createElement('small');detail.textContent=entry.detail;option.append(detail)}
+     list.append(option);
+   });
+   if(!shown.length){const empty=document.createElement('p');empty.className='picker-empty';empty.textContent='Совпадений нет';list.append(empty)}
+   panel.hidden=false;
+   root.classList.toggle('opens-up',innerHeight-input.getBoundingClientRect().bottom<185&&input.getBoundingClientRect().top>200);
+   input.setAttribute('aria-expanded','true');
+   list.scrollTop=0;
+ }
+ function choose(entry){
+   if(!entry)return;
+   select(entry.value);
+   if(multiple&&!input.disabled){input.focus({preventScroll:true});render(input.value)}
+   else close();
+ }
+ input.addEventListener('focus',()=>render());
+ input.addEventListener('click',()=>{if(panel.hidden)render()});
+ input.addEventListener('input',()=>render(input.value));
+ input.addEventListener('keydown',event=>{
+   if(event.key==='Escape'){close();return}
+   if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+     event.preventDefault();
+     if(panel.hidden)render(input.value);
+     if(shown.length)highlight(highlighted<0?(event.key==='ArrowDown'?0:shown.length-1):
+       (highlighted+(event.key==='ArrowDown'?1:-1)+shown.length)%shown.length);
+   }
+   if(event.key==='Enter'&&!panel.hidden&&highlighted>=0){
+     event.preventDefault();choose(shown[highlighted]);
+   }
+ });
+ root.addEventListener('focusout',event=>{if(!root.contains(event.relatedTarget))close()});
+ panel.addEventListener('mousedown',event=>{if(event.target.closest('[data-option]'))event.preventDefault()});
+ panel.addEventListener('click',event=>{const option=event.target.closest('[data-option]');if(option)choose(shown[Number(option.dataset.option)])});
+ toggle.addEventListener('mousedown',event=>event.preventDefault());
+ toggle.addEventListener('click',()=>{
+   if(input.disabled)return;
+   if(panel.hidden){input.focus({preventScroll:true});render()}
+   else close();
+ });
+ return {close, toggle};
+}
+
+function vehicleRow(rules=[['','','','']]){
  const block=document.createElement('div');
  block.className='vehicle';
- const names=rule.slice();
- const id='v'+(++rowId);
+ const picked=[0,1,2,3].map(index=>[...new Set(rules.map(rule=>rule[index]).filter(Boolean))]);
  const allBrands=Object.assign(Object.create(null),...Object.values(data.catalog));
+ const id='v'+(++rowId);
  const levels=['Страна марки','Марка','Модель','Поколение'];
- const guidance=['Оставь пустым для любой страны','Выбери из списка или введи вручную','Введи первые буквы или полное название','Например, III или W203. Пустое поле включает все поколения.'];
- block.innerHTML=levels.map((label,i)=>'<label>'+label+'<input data-level="'+i+'" list="'+id+i+'" maxlength="64" aria-describedby="'+id+'hint'+i+'"><datalist id="'+id+i+'"></datalist><small id="'+id+'hint'+i+'">'+guidance[i]+'</small></label>').join('')+
-   '<div class="make-catalog"><strong>Популярные марки</strong><div class="make-list" data-popular></div>'+
-   '<details><summary>Все марки</summary><label>Поиск по каталогу<input type="search" data-brand-search placeholder="Например, Saab"></label><div class="make-list" data-all></div></details></div>'+
-   '<button type="button" aria-label="Удалить условие">Убрать условие</button>';
- const inputs=[...block.querySelectorAll('[data-level]')];
- const lists=[...block.querySelectorAll('datalist')];
- const all=block.querySelector('[data-all]');
- const search=block.querySelector('[data-brand-search]');
- function brands(){return Object.hasOwn(data.catalog,names[0])?data.catalog[names[0]]:allBrands}
- function buttons(choices){
-   return choices.map(name=>'<button type="button" class="compact" data-make="'+escape(name)+'" aria-pressed="'+(names[1]===name)+'">'+escape(name)+'</button>').join('')||'<small>Марки не найдены</small>';
- }
- function updateCatalog(){
-   const term=search.value.trim().toLowerCase();
-   const choices=Object.keys(brands()).filter(name=>name.toLowerCase().includes(term));
-   all.innerHTML=buttons(choices.sort((a,b)=>a.localeCompare(b,'ru')));
+ const placeholders=['Любая страна','Любая марка','Любая модель','Любое поколение'];
+ block.innerHTML=levels.map((label,i)=>'<div class="vehicle-field"><label for="'+id+i+'">'+label+'</label><input id="'+id+i+'" maxlength="64" autocomplete="off"><div class="chosen-values"></div></div>').join('')+
+   '<div class="vehicle-actions"><button type="button" class="compact" data-popular-toggle>Все марки</button><button type="button" class="compact" aria-label="Удалить условие">Убрать условие</button></div>';
+ const inputs=[...block.querySelectorAll('input')];
+ const chips=[...block.querySelectorAll('.chosen-values')];
+ const brandToggle=block.querySelector('[data-popular-toggle]');
+ let allMakes=false;
+
+ function available(index){
+   const [countries,makes,models]=picked;
+   const brands=Object.hasOwn(data.catalog,countries[0])?data.catalog[countries[0]]:allBrands;
+   const options=Object.hasOwn(brands,makes[0])?brands[makes[0]]:{};
+   if(index===3){
+     const series=Object.hasOwn(options,models[0])?options[models[0]].split(' ').filter(Boolean):[];
+     const generations=data.generations?.[makes[0]]?.[models[0]]||[];
+     const entries=generations.map(([value,label,start,end])=>({value,label,detail:start+(end===start?'':'–'+(end||'н. в.')),selected:picked[index].includes(value)}));
+     return [...entries,...series.filter(value=>!entries.some(entry=>entry.value===value||entry.label===value))
+       .map(value=>({value,label:value,selected:picked[index].includes(value)}))];
+   }
+   const names=[Object.keys(data.catalog),Object.keys(brands),Object.keys(options)][index];
+   if(index===1&&!allMakes&&!inputs[index].value){
+     const popular=data.popular.filter(name=>Object.hasOwn(brands,name));
+     if(popular.length)return popular.map(value=>({value,label:value,selected:picked[index].includes(value)}));
+   }
+   return names.sort(catalogueSort).map(value=>({value,label:value,selected:picked[index].includes(value)}));
  }
  function update(){
-   const makes=brands();
-   const models=Object.hasOwn(makes,names[1])?makes[names[1]]:{};
-   const gens=Object.hasOwn(models,names[2])?models[names[2]].split(' ').filter(Boolean):[];
-   const choices=[Object.keys(data.catalog),Object.keys(makes),Object.keys(models),gens];
-   inputs.forEach((input,i)=>{
-     input.disabled=i>=2&&!names[i-1];
-     if(input.value!==names[i])input.value=names[i];
-     lists[i].innerHTML=choices[i].sort((a,b)=>a.localeCompare(b,'ru')).map(v=>'<option value="'+escape(v)+'"></option>').join('');
+   inputs.forEach((input,index)=>{
+     const descendants=picked.slice(index+1).some(values=>values.length);
+     const blocked=(index>0&&picked.slice(0,index).some(values=>values.length>1))||
+       (index>=2&&!picked[index-1].length)||descendants;
+     input.disabled=controls[index].toggle.disabled=blocked;
+     if(blocked)controls[index].close();
+     input.placeholder=blocked
+       ? descendants?'Задано в условии':index===1?'Выбери одну страну':index===2?'Выбери одну марку':'Выбери одну модель'
+       : picked[index].length?'Добавить ещё':placeholders[index];
+     const names=new Map(available(index).map(option=>[option.value,option]));
+     chips[index].replaceChildren();
+     for(const value of picked[index]){
+       const chip=document.createElement('button');
+       const entry=names.get(value);
+       const caption=entry?[entry.label,entry.detail].filter(Boolean).join(' · '):value;
+       chip.type='button';chip.className='choice-chip';chip.textContent=caption+' ×';
+       chip.setAttribute('aria-label','Убрать '+caption);
+       chip.onclick=()=>change(index,value);
+       chips[index].append(chip);
+     }
    });
-   block.querySelector('[data-popular]').innerHTML=buttons(data.popular.filter(name=>Object.hasOwn(makes,name)));
-   if(block.querySelector('details').open)updateCatalog();
+   brandToggle.disabled=inputs[1].disabled;
  }
- function choose(i,value){
-   names[i]=value;
-   for(let j=i+1;j<names.length;j++)names[j]='';
+ function change(index,value){
+   if(picked[index].includes(value)){
+     picked[index]=picked[index].filter(entry=>entry!==value);
+     if(!picked[index].length)picked.slice(index+1).forEach(values=>values.splice(0));
+   }else{
+     picked[index].push(value);
+   }
+   inputs[index].value='';
    update();
  }
- inputs.forEach((input,i)=>input.oninput=()=>choose(i,input.value));
- block.querySelector('details').ontoggle=()=>{if(block.querySelector('details').open)updateCatalog()};
- search.oninput=updateCatalog;
- block.querySelector('.make-catalog').onclick=e=>{
-   if(e.target.dataset.make){
-     choose(1,e.target.dataset.make);
-     inputs[2].focus();
-   }
+ const controls=inputs.map((input,index)=>picker(input,()=>available(index),value=>change(index,value),{multiple:true,cards:index===3}));
+
+ function commitText(index){
+   const input=inputs[index], value=input.value.trim();
+   if(!value||input.disabled)return;
+   const exact=available(index).find(option=>searchText(option.label)===searchText(value));
+   if(index===0&&!exact)return;
+   const chosen=exact?.value||value;
+   if(!picked[index].includes(chosen))change(index,chosen);
+   input.value='';
+ }
+ inputs.forEach((input,index)=>{
+   input.addEventListener('keydown',event=>{
+     if(event.key!=='Enter'||event.defaultPrevented||!input.value.trim())return;
+     event.preventDefault();commitText(index);controls[index].close();
+   });
+   input.addEventListener('change',()=>commitText(index));
+ });
+ brandToggle.onclick=()=>{
+   allMakes=!allMakes;
+   brandToggle.textContent=allMakes?'Популярные марки':'Все марки';
+   inputs[1].focus();
  };
  block.querySelector('[aria-label="Удалить условие"]').onclick=()=>block.remove();
+ block.rules=()=>{
+   inputs.forEach((_,index)=>commitText(index));
+   if(inputs[0].value.trim())throw Error('Выбери страну из списка.');
+   let rows=[[]];
+   for(const values of picked)rows=rows.flatMap(row=>(values.length?values:['']).map(value=>[...row,value]));
+   return rows.filter(rule=>rule.some(Boolean));
+ };
  update();
  return block;
+}
+
+function groupRules(rules){
+ const groups=new Map();
+ for(const rule of rules){
+   const depth=rule.findLastIndex(Boolean);
+   const key=JSON.stringify([depth,...rule.slice(0,depth)]);
+   if(!groups.has(key))groups.set(key,[]);
+   groups.get(key).push(rule);
+ }
+ return groups.size?[...groups.values()]:[undefined];
 }
 let rowId=0;
 function subscriptions(){
@@ -134,20 +280,36 @@ function subscriptions(){
  const host=x.url?new URL(x.url).hostname:'www.avito.ru';
  const platform=Object.keys(data.platforms).find(p=>host===p||host.endsWith('.'+p))||'avito.ru';
  const formOpen=Boolean(editing)||data.subs.length===0;
- return '<details class="editor" '+(formOpen?'open':'')+'><summary>'+(x.id?'Изменить подборку':'Новая подборка')+'</summary><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Площадка<select name="platform">'+Object.entries(data.platforms).map(([p,[name]])=>'<option value="'+escape(p)+'" '+(p===platform?'selected':'')+'>'+escape(name)+'</option>').join('')+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" title="От 10 минут до суток" required value="'+escape(x.minutes||45)+'"><small>От 10 минут до суток</small></label><div class="wide">'+field('url','Ссылка на региональную или сохранённую выдачу (по желанию)',x.url||'','url')+'</div><fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Достаточно совпадения с одной строкой. Пустой список включает все марки.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-click="locate">Моё местоположение</button><div class="geo"><label>Центр поиска<select id="city"><option value="">Свои координаты</option>'+opts(Object.keys(data.cities))+'</select></label><label>Широта<input name="lat" type="number" step="any" min="-90" max="90" placeholder="55.7558" value="'+escape(x.lat)+'"></label><label>Долгота<input name="lon" type="number" step="any" min="-180" max="180" placeholder="37.6173" value="'+escape(x.lon)+'"></label><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'number')).join('')+'<button class="primary">Сохранить подборку</button></form></details>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(new URL(s.url).hostname)+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
+ return '<details class="editor" '+(formOpen?'open':'')+'><summary>'+(x.id?'Изменить подборку':'Новая подборка')+'</summary><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Площадка<select name="platform">'+Object.entries(data.platforms).map(([p,[name]])=>'<option value="'+escape(p)+'" '+(p===platform?'selected':'')+'>'+escape(name)+'</option>').join('')+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" title="От 10 минут до суток" required value="'+escape(x.minutes||45)+'"><small>От 10 минут до суток</small></label><div class="wide">'+field('url','Ссылка на региональную или сохранённую выдачу (по желанию)',x.url||'','url')+'</div><fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Можно выбрать несколько значений. Для другой марки со своими моделями добавь условие.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-click="locate">Моё местоположение</button><div class="geo"><div><label for="city">Город</label><input id="city" autocomplete="off" placeholder="Название или регион"></div><label>Широта<input name="lat" type="number" step="any" min="-90" max="90" placeholder="55.7558" value="'+escape(x.lat)+'"></label><label>Долгота<input name="lon" type="number" step="any" min="-180" max="180" placeholder="37.6173" value="'+escape(x.lon)+'"></label><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>При выборе города радиус по умолчанию — 50 км. 0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'number')).join('')+'<button class="primary">Сохранить подборку</button></form></details>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(new URL(s.url).hostname)+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
 }
 function initVehicles(){
  const rows=document.querySelector('#vehicleRows');
  if(!rows)return;
  const rules=JSON.parse(editing?.rules||'[]');
- for(const rule of rules.length?rules:[['','','','']])rows.append(vehicleRow(rule));
+ for(const group of groupRules(rules))rows.append(vehicleRow(group));
  const form=rows.closest('form');
  form.elements.platform.onchange=()=>{form.elements.url.value=''};
- document.querySelector('#city').onchange=e=>{
-   const coords=data.cities[e.target.value];
-   if(coords){form.elements.lat.value=coords[0];form.elements.lon.value=coords[1]}
+ const city=document.querySelector('#city');
+ const cities=Object.keys(data.cities);
+ const {lat,lon,radius}=form.elements;
+ city.value=cities.find(name=>data.cities[name][0]===Number(lat.value)&&data.cities[name][1]===Number(lon.value))||'';
+ let chosenCity=city.value;
+ const chooseCity=name=>{
+   chosenCity=city.value=name;
+   [lat.value,lon.value]=data.cities[name];
+   if(Number(radius.value)===0)radius.value=50;
  };
- for(const k of ['lat','lon'])form.elements[k].oninput=()=>{document.querySelector('#city').value=''};
+ picker(city,()=>cities.map(name=>({value:name,label:name})),chooseCity);
+ city.oninput=()=>{
+   if(!chosenCity)return;
+   chosenCity='';
+   lat.value=lon.value='';
+ };
+ city.onchange=()=>{
+   const exact=cities.find(name=>searchText(name)===searchText(city.value));
+   if(exact)chooseCity(exact);
+ };
+ for(const coordinate of [lat,lon])coordinate.oninput=()=>{chosenCity=city.value=''};
 }
 function quotes(){return '<section><h2>Добавить цену запчасти</h2><form data-action="/quote">'+[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([k,n])=>field(k,n,'','text',true)).join('')+'<label>Деталь<select name="part">'+opts(data.parts)+'</select></label><label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+field('price','Цена за штуку, ₽','','number',true)+field('source','Ссылка на предложение','','url',true)+'<button class="primary">Добавить цену</button></form></section>'+data.quotes.map(q=>'<article><div class="row"><strong>'+escape([q.brand,q.model,q.gen,q.part].join(' · '))+'</strong><b>'+money(q.price)+'</b></div><div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noreferrer">Источник цены ↗</a><button data-del="'+q.id+'">Удалить цену</button></div></article>').join('')}
 function access(){return '<section><h2>Пользователи Telegram</h2><button class="primary" data-click="invite">Создать приглашение</button><p id="invite"></p>'+data.members.map(u=>'<p class="row"><span>'+escape(u)+(u===data.uid?' · владелец':'')+'</span>'+(u===data.uid?'':'<button data-revoke="'+escape(u)+'">Отозвать доступ</button>')+'</p>').join('')+'</section>'}
@@ -170,7 +332,8 @@ function draw(){
 function fail(e){msg.textContent=e.message}
 app.onsubmit=async e=>{e.preventDefault();let f=e.target;try{const payload=Object.fromEntries(new FormData(f));
 if(f.dataset.action==='/sub'){
- payload.rules=[...f.querySelectorAll('.vehicle')].map(row=>[...row.querySelectorAll('[data-level]')].map(el=>el.value.trim())).filter(rule=>rule.some(Boolean));
+ payload.rules=[...f.querySelectorAll('.vehicle')].flatMap(row=>row.rules());
+ if(payload.rules.length>40)throw Error('В одной подборке можно сохранить до 40 условий.');
  if(editing){for(const k of ['brand','model','gen'])payload[k]=editing[k]||''}
  if(Number(payload.radius)>0&&(payload.lat===''||payload.lon===''))throw Error('Выбери центр поиска или введи координаты.');
 }
