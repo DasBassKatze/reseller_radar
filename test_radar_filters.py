@@ -51,6 +51,33 @@ class RadarFiltersTest(unittest.TestCase):
         self.assertIn('без координат 1',status)
         self.assertEqual(self.db.execute('select state from item order by url').fetchall(),[('ok',),('skip',),('skip',),('skip',)])
 
+    def test_price_drop_revisits_previously_rejected_listing(self):
+        feed='https://www.avito.ru/rossiya/avtomobili'
+        listing=feed+'/ford_123'
+        self.db.execute("insert into sub(id,uid,url) values(1,'1',?)",(feed,))
+        row=(1,'перепродажа','Ford',feed,0,800000,30000,50000)
+        price=750000
+        def fetch(url):
+            page=radar.Page()
+            if url==feed:
+                page.links=[listing]
+            else:
+                page.feed(f'<h1>Ford Focus</h1><meta itemprop="price" content="{price}">'
+                          '<div itemprop="description">В хорошем состоянии</div>'
+                          '<script type="application/ld+json">{"vehicleIdentificationNumber":"WF0KXXGCBKHM12345"}</script>')
+            return page
+        with patch.object(radar,'fetch',fetch),patch.object(radar.time,'sleep'):
+            radar.scan(self.db,row,'',{})
+            item_id,state,vin=self.db.execute('select rowid,state,vin from item').fetchone()
+            self.assertEqual((state,vin),('skip','WF0KXXGCBKHM12345'))
+            price=700000
+            radar.scan(self.db,row,'',{})
+            self.assertEqual(self.db.execute('select state,sent,price_notice from item').fetchone(),('ok',0,750000))
+            self.db.execute('update item set sent=1,price_notice=0')
+            radar.scan(self.db,row,'',{})
+            self.assertEqual(self.db.execute('select sent from item').fetchone(),(1,))
+            self.assertEqual(self.db.execute('select price from price_history where item_id=? order by rowid',(item_id,)).fetchall(),[(750000,),(700000,)])
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

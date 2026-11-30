@@ -112,9 +112,18 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         db.row_factory=sqlite3.Row
                         def rows(sql):
                             return [dict(r) for r in db.execute(sql,(uid,))]
+                        reports=rows("""select item.rowid as item_id,item.url,card,state,sub.name,sub.mode,price,vin
+                            from item join sub on sid=id where uid=? and state in ('ok','review','risk')
+                            order by checked desc,item.rowid desc limit 100""")
+                        for report in reports:
+                            report['history']=[list(row) for row in db.execute(
+                                'select price,observed from price_history where item_id=? order by observed desc,rowid desc limit 10',
+                                (report.pop('item_id'),))]
+                            vin=report.pop('vin')
+                            report['vehicle']=digest(uid+':'+vin) if vin else ''
                         return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,cities=CITIES,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
                             subs=rows('select * from sub where uid=? order by id desc'),
-                            items=rows("select item.url,card,state,sub.name,sub.mode from item join sub on sid=id where uid=? and state in ('ok','review','risk') order by item.rowid desc limit 100"),
+                            items=reports,
                             quotes=rows('select rowid as id,* from quote where uid=? order by created desc'),
                             members=[r[0] for r in db.execute('select uid from member')] if admin else []))
                     if not post:
@@ -158,7 +167,6 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                             updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
                             if not updated.rowcount:
                                 return self.respond(404,{'error':'Подборка не найдена'})
-                            db.execute("delete from item where sid=? and state='skip'",(number('id'),))
                         else:
                             db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
                     elif self.path=='/toggle':

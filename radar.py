@@ -73,6 +73,8 @@ class Page(HTMLParser):
             self.meta.update(latitude=a["data-map-lat"], longitude=a["data-map-lon"])
         key = "jsonld" if tag=="script" and a.get("type")=="application/ld+json" else None
         marker = str(a.get("data-marker") or a.get("data-ftid") or a.get("class") or "").lower()
+        if prop and prop.lower() in ("vin", "vehicleidentificationnumber"):
+            key = prop.lower()
         if prop == "description" or any(x in marker for x in ["item-view/item-description", "bulletin-description", "cardescription__text", "cardescriptionhtml"]):
             key = "description"
         if prop == "price" or "item-view/item-price" in marker:
@@ -159,14 +161,43 @@ def links(page, url):
     return result
 
 
+def listing_price(page):
+    price = page.meta.get("product:price:amount") or page.meta.get("price") or page.field("price")
+    match = re.fullmatch(r"([\d\s\xa0]+)(?:[.,]00?)?\s*(?:₽|руб\.?)?", price.strip())
+    digits = "".join(match[1].split()) if match else ""
+    return int(digits) if 0 < len(digits) <= 12 else 0
+
+
+def vehicle_vin(page):
+    names = ("vehicleidentificationnumber", "vin")
+    vins = [page.meta.get(name, "") for name in names]
+    for name in names:
+        vins.append(page.field(name))
+    for source in page.fields.get("jsonld", []):
+        try:
+            payload = json.loads(source)
+        except (ValueError, RecursionError):
+            continue
+        stack = [payload]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                vins.extend(node.get(field, "") for field in ("vehicleIdentificationNumber", "vin"))
+                stack.extend(node.get(field) for field in ("@graph", "mainEntity", "itemOffered", "offers"))
+    valid = {vin.strip().upper() for vin in vins if isinstance(vin, str)
+             and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin.strip().upper()) and len(set(vin.strip().upper())) >= 5
+             and vin.strip()[-4:].isdigit()}
+    return valid.pop() if len(valid) == 1 else ""
+
+
 def assess(page, subscription, db, vehicle, key):
     _, mode, name, _, cap, target, costs, minimum = subscription
     title = page.field("title") or page.meta.get("og:title", "")
     if not title or re.search("captcha|капча|доступ ограничен|проверка браузера", title, re.I):
         raise ValueError("Карточка недоступна")
-    price_text = page.meta.get("product:price:amount") or page.meta.get("price") or page.field("price")
-    match = re.fullmatch(r"([\d\s\xa0]+)(?:[.,]00?)?\s*(?:₽|руб\.?)?", price_text.strip())
-    price = int("".join(match[1].split())) if match else 0
+    price = listing_price(page)
     if cap and price > cap:
         return "skip", ""
     desc = page.field("description") or page.meta.get("description:full","")
@@ -228,7 +259,15 @@ def initialize(db):
             db.execute("update sub set minutes=case when url like '%avito.ru/%' then coalesce((select cast(value as integer) from config where key='avito_minutes'),45) else 10 end")
         if 'retry' not in {r[1] for r in db.execute("pragma table_info(item)")}:
             db.execute("alter table item add column retry real default 0")
+        item_columns = {r[1] for r in db.execute("pragma table_info(item)")}
+        for field, definition in (("price","integer default 0"),("vin","text default ''"),
+                                  ("checked","real default 0"),("price_notice","integer default 0")):
+            if field not in item_columns:
+                db.execute(f"alter table item add column {field} {definition}")
         db.executescript("""
+        create table if not exists price_history(item_id integer, price integer, observed real);
+        create index if not exists price_history_item on price_history(item_id,observed desc);
+        create table if not exists vin_delivery(uid text, vin text, price integer, state text, primary key(uid,vin));
         create table if not exists member(uid text primary key);
         create table if not exists ticket(digest text primary key,kind,uid,expires);
         create table if not exists quote(uid,brand,model,gen,part,price,source,created,unique(uid,brand,model,gen,part,source));
@@ -257,6 +296,35 @@ def redeem(db,kind,token):
     return row
 
 
+def save_observation(db, sid, link, revision, state, card, price, vin, now):
+    with db:
+        if not db.in_transaction:
+            db.execute("begin immediate")
+        if not db.execute("select 1 from sub where id=? and active=1 and revision=?", (sid,revision)).fetchone():
+            return
+        previous = db.execute("select rowid,state,price,price_notice,sent from item where sid=? and url=?", (sid,link)).fetchone()
+        if previous:
+            item_id, old_state, old_price, notice, sent = previous
+            dropped = 0 < price < old_price
+            entering = state in ("ok","review") and (old_state not in ("ok","review") or old_state == "review" and state == "ok")
+            requeue = entering or (state in ("ok","review") and dropped)
+            if requeue:
+                sent = 0
+                if dropped and not notice:
+                    notice = old_price
+            if state not in ("ok","review") or (notice and price >= notice):
+                notice = 0
+            db.execute("""update item set state=?,card=?,price=?,vin=coalesce(nullif(?,''),vin),checked=?,
+                          price_notice=?,sent=?,retry=case when ? then 0 else retry end where rowid=?""",
+                       (state,card,price or old_price,vin,now,notice,sent,requeue,item_id))
+        else:
+            old_price = 0
+            item_id = db.execute("insert into item(sid,url,state,card,price,vin,checked) values(?,?,?,?,?,?,?)",
+                                 (sid,link,state,card,price,vin,now)).lastrowid
+        if price and price != old_price:
+            db.execute("insert into price_history values(?,?,?)",(item_id,price,now))
+
+
 def scan(db, row, key, search_pages, revision=None):
     vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
@@ -280,10 +348,11 @@ def scan(db, row, key, search_pages, revision=None):
     if not pages:
         raise ValueError("; ".join(dict.fromkeys(feed_errors))[:160] or "Нет доступных карточек")
     urls=list(dict.fromkeys(u for group in zip_longest(*pages) for u in group if u))
+    checked = {link: seen for link, seen in db.execute("select url,checked from item where sid=?", (sid,))}
+    new_links = [link for link in urls if link not in checked][:15]
+    old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
     count = errors = missing_geo = 0
-    for link in urls:
-        if db.execute("select 1 from item where sid=? and url=?", (sid, link)).fetchone():
-            continue
+    for link in new_links + old_links:
         time.sleep(3)
         try:
             page=fetch(link)
@@ -310,12 +379,9 @@ def scan(db, row, key, search_pages, revision=None):
             if errors >= 4:
                 break
             continue
-        with db:
-            db.execute("insert or ignore into item(sid,url,state,card) select ?,?,?,? where exists(select 1 from sub where id=? and active=1 and revision=?)", (sid,link,state,card,sid,vehicle[8]))
+        save_observation(db,sid,link,vehicle[8],state,card,listing_price(page),vehicle_vin(page),time.time())
         count += 1
-        if count == 15:
-            break
-    return f"прочитано новых {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}"
+    return f"проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}"
 
 
 def worker(key):
@@ -451,17 +517,31 @@ def run(cfg):
                 if reply:
                     send(cid,reply)
             if setting("owner"):
-                pending=db.execute("select item.rowid,card,item.url,sub.uid,state from item join sub on sub.id=sid join member on member.uid=sub.uid where state in ('ok','review') and sent=0 and active=1 and retry<=? order by item.rowid limit 5",(time.time(),)).fetchall()
-                for rid,card,url,uid,state in pending:
+                pending=db.execute("""select item.rowid,card,item.url,sub.uid,state,vin,price,price_notice,checked
+                    from item join sub on sub.id=sid join member on member.uid=sub.uid
+                    where state in ('ok','review') and sent=0 and active=1 and retry<=?
+                    order by case when state='ok' then 0 else 1 end, case when price>0 then price else 1e15 end, item.rowid limit 5""",(time.time(),)).fetchall()
+                for rid,card,url,uid,state,vin,price,notice,checked in pending:
+                    if not db.execute("select 1 from item join sub on sid=id where item.rowid=? and checked=? and active=1 and sent=0",(rid,checked)).fetchone():
+                        continue
+                    delivered = db.execute("select price,state from vin_delivery where uid=? and vin=?",(uid,vin)).fetchone() if vin else None
+                    if delivered and not (state == "ok" and delivered[1] == "review") and (not price or (delivered[0] and price >= delivered[0])):
+                        with db:
+                            db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
+                        continue
+                    previous_price = notice or (delivered[0] if delivered else 0)
+                    prefix = f"Цена снизилась: {previous_price:,} → {price:,} ₽\n" if 0 < price < previous_price else ""
                     try:
-                        send(uid,("Нужна проверка\n" if state=="review" else "Подходит\n")+card+"\n"+url)
+                        send(uid,prefix+("Нужна проверка\n" if state=="review" else "Подходит\n")+card+"\n"+url)
                     except (OSError,ValueError) as exc:
                         logging.warning("Ошибка доставки: %s",type(exc).__name__)
                         with db:
                             db.execute("update item set retry=? where rowid=?",(time.time()+300,rid))
                         continue
                     with db:
-                        db.execute("update item set sent=1 where rowid=?", (rid,))
+                        db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
+                        if vin:
+                            db.execute("insert or replace into vin_delivery values(?,?,?,?)",(uid,vin,price,state))
         except Exception as exc:
             logging.warning("Telegram: %s",type(exc).__name__)
             time.sleep(15)

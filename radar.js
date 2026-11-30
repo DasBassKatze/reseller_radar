@@ -9,7 +9,31 @@ function field(k,label,value='',type='text',required=false){return '<label>'+lab
 async function api(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{});const res=await r.json();if(!r.ok){if(r.status===401)login();throw Error(res.error||'Ошибка запроса')}return res}
 function login(){data=null;exit.hidden=true;document.querySelector('#identity').textContent='';app.innerHTML='<section id="login"><h1>Личный кабинет</h1><p>Отправь боту команду <b>/web</b> и введи полученный одноразовый код.</p><form data-action="/login">'+field('code','Код из Telegram','','text',true)+'<button class="primary">Войти</button></form></section>'}
 async function refresh(){data=await api('/data');draw()}
-function report(){let items=data.items.filter(i=>(!filter||i.state===filter)&&(!mode||i.mode===mode));return '<div class="stats">'+[['Подходят','ok'],['На проверке','review'],['Стоп-признаки','risk']].map(([n,s])=>'<div class="stat">'+n+'<strong>'+data.items.filter(x=>x.state===s).length+'</strong></div>').join('')+'</div><div class="tools"><select aria-label="Статус" id="filter"><option value="">Все статусы</option>'+Object.entries(statuses).map(([k,v])=>'<option value="'+k+'" '+(k===filter?'selected':'')+'>'+v+'</option>').join('')+'</select><select aria-label="Режим" id="mode"><option value="">Все режимы</option>'+opts(['интерес','перепродажа'],mode)+'</select><button data-click="refresh">Обновить</button></div>'+ (items.map(i=>'<article><div class="row"><h3>'+escape(i.name)+'</h3><span class="badge '+(i.state==='review'?'warn':i.state)+'">'+statuses[i.state]+'</span></div><pre>'+escape(i.card)+'</pre><a target="_blank" rel="noreferrer" href="'+escape(i.url)+'">Открыть объявление ↗</a></article>').join('')||'<section>Здесь появятся отчёты по объявлениям. Источники и состояние опроса доступны в подборках.</section>')}
+function groupReports(items){
+ const groups=new Map();
+ for(const item of items){
+   const key=item.vehicle||item.url;
+   if(!groups.has(key))groups.set(key,new Map());
+   const offers=groups.get(key);
+   if(!offers.has(item.url))offers.set(item.url,item);
+ }
+ return [...groups.values()].map(offers=>[...offers.values()].sort((a,b)=>
+   Number(b.state==='ok')-Number(a.state==='ok')||(a.price||Infinity)-(b.price||Infinity)));
+}
+function offerLink(item){
+ return '<a target="_blank" rel="noreferrer" href="'+escape(item.url)+'">'+escape(new URL(item.url).hostname)+'</a>';
+}
+function priceHistory(item){
+ if(!item.history.length)return '';
+ return '<details><summary>История цены · '+offerLink(item)+'</summary><ul>'+item.history.map(([price,observed])=>
+ '<li>'+escape(new Date(observed*1000).toLocaleString('ru-RU'))+' · '+money(price)+'</li>').join('')+'</ul></details>';
+}
+function reportCard(group){
+ const i=group[0];
+ const other=group.slice(1).map(offer=>'<li>'+offerLink(offer)+' · '+(offer.price?money(offer.price):'Цена неизвестна')+'</li>').join('');
+ return '<article><div class="row"><h3>'+escape(i.name)+'</h3><span class="badge '+(i.state==='review'?'warn':i.state)+'">'+statuses[i.state]+'</span></div><pre>'+escape(i.card)+'</pre>'+offerLink(i)+(other?'<details><summary>Другие объявления этой машины</summary><ul>'+other+'</ul></details>':'')+group.map(priceHistory).join('')+'</article>';
+}
+function report(){let items=data.items.filter(i=>(!filter||i.state===filter)&&(!mode||i.mode===mode));return '<div class="stats">'+[['Подходят','ok'],['На проверке','review'],['Стоп-признаки','risk']].map(([n,s])=>'<div class="stat">'+n+'<strong>'+data.items.filter(x=>x.state===s).length+'</strong></div>').join('')+'</div><div class="tools"><select aria-label="Статус" id="filter"><option value="">Все статусы</option>'+Object.entries(statuses).map(([k,v])=>'<option value="'+k+'" '+(k===filter?'selected':'')+'>'+v+'</option>').join('')+'</select><select aria-label="Режим" id="mode"><option value="">Все режимы</option>'+opts(['интерес','перепродажа'],mode)+'</select><button data-click="refresh">Обновить</button></div>'+ (groupReports(items).map(reportCard).join('')||'<section>Здесь появятся отчёты по объявлениям. Источники и состояние опроса доступны в подборках.</section>')}
 function vehicleRow(rule=['','','','']){
  const levels=['Страна марки','Марка','Модель','Поколение'];
  const block=document.createElement('div');
