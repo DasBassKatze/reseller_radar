@@ -108,3 +108,11 @@ code{background:#e8eeea;padding:2px 5px;border-radius:4px;color:#214e47}
 .generation-panel .picker-option[aria-selected=true]{background:#dbece6;border-color:#71a697}
 .generation-panel .picker-option small{display:block;margin-top:4px;font-size:12px;font-weight:400}
 @media(max-width:700px){.generation-panel{width:100%}}
+
+.platform-choices{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.platform-choice{display:flex;flex-direction:row;align-items:center;gap:7px;cursor:pointer;padding:7px 11px;background:white;border:1px solid var(--line);border-radius:8px}
+.platform-choice:has(input:checked){border-color:#71a697;background:#e4efeb;color:#17483e}
+.platform-choice input{width:auto;margin:0;accent-color:var(--teal)}
+.platform-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.scan-status{white-space:pre-line}
+@media(max-width:700px){.platform-links{grid-template-columns:1fr}}

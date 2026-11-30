@@ -107,6 +107,34 @@ class RadarFiltersTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             criteria([['','Ford','Explorer','@1990-1995']])
 
+    def test_multiple_sources_keep_scanning_after_one_site_fails(self):
+        avito='https://www.avito.ru/rossiya/avtomobili'
+        drom='https://auto.drom.ru/'
+        farpost='https://www.farpost.ru/auto/sale/'
+        sources={'avito.ru':avito, 'drom.ru':drom, 'farpost.ru':farpost}
+        self.db.execute("insert into sub(id,uid,url,source_urls) values(1,'1',?,?)",
+                        (avito,json.dumps(sources)))
+        row=(1,'интерес','Ford',avito,0,0,0,0)
+        cards={'https://auto.drom.ru/ford/focus/1234567.html',
+               'https://www.farpost.ru/vladivostok/auto/sale/ford-focus-1234567.html'}
+
+        def fetch(url):
+            if url == avito:
+                raise radar.HTTPError(url,429,'Too many requests',None,None)
+            page=radar.Page()
+            if url in cards:
+                page.feed('<h1>Ford Focus</h1><meta itemprop="price" content="600000">'
+                          '<div itemprop="description">Хорошее состояние</div>')
+            else:
+                page.links=[link for link in cards if radar.site(link)==radar.site(url)]
+            return page
+
+        with patch.object(radar,'fetch',fetch),patch.object(radar.time,'sleep'):
+            status=radar.scan(self.db,row,'',{})
+        self.assertIn('Авито',status)
+        self.assertIn('429',status)
+        self.assertEqual({url for url, in self.db.execute("select url from item where state='ok'")},cards)
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

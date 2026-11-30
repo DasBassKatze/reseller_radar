@@ -143,13 +143,26 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         db.commit()
                         return self.respond(200,{},'')
                     if self.path=='/sub':
-                        name,mode,url=val('name'),val('mode'),val('url',2048)
-                        platform=val('platform') or site(url)
-                        if platform not in PLATFORMS:
-                            raise ValueError('Неизвестная площадка')
-                        url=url or PLATFORMS[platform][1]
-                        if site(url)!=platform:
-                            raise ValueError('Ссылка должна вести на выбранную площадку')
+                        name, mode = val('name'), val('mode')
+                        requested = args.get('sources')
+                        if 'sources' not in args:
+                            legacy_url = val('url', 2048)
+                            requested = {val('platform') or site(legacy_url): legacy_url}
+                        if not isinstance(requested, dict) or not requested:
+                            return self.respond(400, {'error': 'Выбери хотя бы одну площадку'})
+                        sources = {}
+                        for platform, link in requested.items():
+                            if platform not in PLATFORMS or not isinstance(link, str) or len(link) > 2048:
+                                return self.respond(400, {'error': 'Проверь площадку и длину ссылки'})
+                            url = link.strip() or PLATFORMS[platform][1]
+                            try:
+                                matches = site(url) == platform
+                            except ValueError:
+                                matches = False
+                            if not matches:
+                                return self.respond(400, {'error': f'Укажи HTTPS-ссылку на {PLATFORMS[platform][0]}'})
+                            sources[platform] = url
+                        primary_url = next(iter(sources.values()))
                         minutes=int(args.get('minutes',45))
                         if not 10<=minutes<=1440 or str(minutes)!=str(args.get('minutes',45)):
                             raise ValueError('Интервал от 10 до 1440 минут')
@@ -162,13 +175,13 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         car=[cartext(val(k)) for k in ('brand','model','gen')]
                         if not name or mode not in ('интерес','перепродажа') or (mode=='перепродажа' and not sums[1]) or (any(car) and not all(car)):
                             raise ValueError('Проверьте название, цену продажи и комплект полей автомобиля')
-                        params=(name,mode,url,*sums,*car,minutes,rules,lat,lon,radius)
+                        params=(name,mode,primary_url,*sums,*car,minutes,rules,lat,lon,radius,json.dumps(sources,ensure_ascii=False))
                         if val('id'):
-                            updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
+                            updated=db.execute('update sub set name=?,mode=?,url=?,cap=?,target=?,costs=?,minimum=?,brand=?,model=?,gen=?,minutes=?,rules=?,lat=?,lon=?,radius=?,source_urls=?,revision=revision+1,due=0 where id=? and uid=?',(*params,number('id'),uid))
                             if not updated.rowcount:
                                 return self.respond(404,{'error':'Подборка не найдена'})
                         else:
-                            db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
+                            db.execute('insert into sub(name,mode,url,cap,target,costs,minimum,brand,model,gen,minutes,rules,lat,lon,radius,source_urls,uid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*params,uid))
                     elif self.path=='/toggle':
                         db.execute('update sub set active=1-active,due=0,revision=revision+1 where uid=? and id=?',(uid,number('id')))
                     elif self.path=='/quote':

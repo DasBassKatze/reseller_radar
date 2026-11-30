@@ -6,7 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
-from filters import distance, listing_point, select_car, searches, vehicle_title
+from filters import PLATFORMS, distance, listing_point, select_car, searches, vehicle_title
 import json
 import logging
 import logging.handlers
@@ -308,7 +308,7 @@ def initialize(db):
             if field not in {r[1] for r in db.execute("pragma table_info(sub)")}:
                 db.execute(f"alter table sub add column {field} text default ''")
         columns={r[1] for r in db.execute("pragma table_info(sub)")}
-        for field,definition in {"rules":"text default '[]'", "minutes":"integer default 45","lat":"real","lon":"real","radius":"real default 0","revision":"integer default 0"}.items():
+        for field,definition in {"rules":"text default '[]'", "minutes":"integer default 45","lat":"real","lon":"real","radius":"real default 0","revision":"integer default 0","source_urls":"text default '{}'"}.items():
             if field not in columns:
                 db.execute(f"alter table sub add column {field} {definition}")
         if "minutes" not in columns:
@@ -382,14 +382,35 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now):
 
 
 def scan(db, row, key, search_pages, revision=None):
-    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision from sub where id=?",(row[0],)).fetchone()
+    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
         return "Подборка изменилась"
-    sid, url = row[0], row[3]
-    rules=json.loads(vehicle[4])
+    rules = json.loads(vehicle[4])
+    sources = json.loads(vehicle[9]) or {site(row[3]): row[3]}
+    if len(sources) == 1:
+        platform, url = next(iter(sources.items()))
+        return scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
+
+    statuses = []
+    successful = False
+    for platform, url in sources.items():
+        try:
+            status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
+            successful = True
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            status = str(exc)[:160]
+        statuses.append(f"{PLATFORMS[platform][0]} — {status}")
+    summary = "\n".join(statuses)
+    if not successful:
+        raise ValueError(summary)
+    return summary
+
+
+def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
+    sid = row[0]
     pages=[]
     feed_errors=[]
-    for feed in searches(url,rules,site(url)):
+    for feed in searches(url,rules,platform):
         try:
             if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
                 pages.append([feed])
@@ -456,7 +477,7 @@ def worker(key):
                 status=scan(db,row,key,search_pages,revision)
             except Exception as exc:
                 failures=old_failures+1
-                status=str(exc)[:160]
+                status=str(exc)[:1000]
             delay=max(minutes*60,min(3600,300*2**min(failures,4)))
             with db:
                 db.execute("update sub set status=?,failures=?,due=? where id=? and active=1 and revision=?",(time.strftime("%H:%M")+" "+status,failures,time.time()+delay,row[0],revision))

@@ -13,10 +13,34 @@ const hints={
  url:'Вставь ссылку на результаты поиска. Пустое поле использует общую выдачу площадки.',
  code:'Код из ответа бота на /web'
 };
+const groupDigits=digits=>digits.replace(/\B(?=(\d{3})+(?!\d))/g,' ');
 function field(key,label,value='',type='text',required=false){
  const hint=hints[key];
- return '<label>'+label+'<input name="'+key+'" type="'+type+'" value="'+escape(value)+'" '+(required?'required':'')+(type==='number'?' min="0" max="1000000000000"':'')+(hint?' aria-describedby="hint-'+key+'"':'')+'>'+(hint?'<small id="hint-'+key+'">'+escape(hint)+'</small>':'')+'</label>';
+ const currency=type==='currency';
+ const inputType=currency?'text':type;
+ const displayed=currency?groupDigits(String(value??'')):value;
+ return '<label>'+label+'<input name="'+key+'" type="'+inputType+'" value="'+escape(displayed)+'" '+(required?'required':'')+(currency?' data-currency inputmode="numeric" autocomplete="off"':'')+(hint?' aria-describedby="hint-'+key+'"':'')+'>'+(hint?'<small id="hint-'+key+'">'+escape(hint)+'</small>':'')+'</label>';
 }
+
+function formatCurrency(input){
+ const original=input.value;
+ const digits=original.replace(/[\s₽]/g,'');
+ if(!/^[\d\s]*₽?\s*$/.test(original)||Number(digits)>1e12){
+   input.setCustomValidity('Введи целую сумму от 0 до 1 000 000 000 000 ₽.');
+   return;
+ }
+ input.setCustomValidity('');
+ const formatted=groupDigits(digits);
+ if(original===formatted)return;
+ const left=original.slice(0,input.selectionStart).replace(/\D/g,'').length;
+ const caret=left?[...formatted.matchAll(/\d/g)][left-1].index+1:0;
+ input.value=formatted;
+ input.setSelectionRange(caret,caret);
+}
+
+app.addEventListener('input',event=>{
+ if(event.target.matches('[data-currency]'))formatCurrency(event.target);
+});
 async function api(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{});const res=await r.json();if(!r.ok){if(r.status===401)login();throw Error(res.error||'Ошибка запроса')}return res}
 const navigation=document.querySelector('#navigation');
 function login(){
@@ -275,12 +299,31 @@ function groupRules(rules){
  return groups.size?[...groups.values()]:[undefined];
 }
 let rowId=0;
+function subscriptionSources(subscription){
+ const sources=JSON.parse(subscription.source_urls||'{}');
+ if(Object.keys(sources).length)return sources;
+ const host=subscription.url?new URL(subscription.url).hostname:'avito.ru';
+ const primary=Object.keys(data.platforms).find(domain=>host===domain||host.endsWith('.'+domain))||'avito.ru';
+ return {[primary]:subscription.url||''};
+}
+function sourceFields(subscription){
+ const sources=subscriptionSources(subscription);
+ const platforms=Object.entries(data.platforms);
+ const choices=platforms.map(([domain,[name]])=>
+   '<label class="platform-choice"><input type="checkbox" data-source="'+escape(domain)+'" '+(Object.hasOwn(sources,domain)?'checked':'')+'><span>'+escape(name)+'</span></label>').join('');
+ const links=platforms.map(([domain,[name,defaultUrl]])=>{
+   const selected=Object.hasOwn(sources,domain);
+   const value=sources[domain]===defaultUrl?'':sources[domain];
+   return '<label data-source-link="'+escape(domain)+'" '+(selected?'':'hidden')+'>Ссылка на '+escape(name)+
+     '<input type="url" maxlength="2048" placeholder="'+escape(defaultUrl)+'" value="'+escape(value)+'" '+(selected?'':'disabled')+'></label>';
+ }).join('');
+ return '<fieldset class="wide"><legend>Площадки</legend><div class="platform-choices">'+choices+'</div><div class="platform-links">'+links+'</div><small>Пустая ссылка использует общую выдачу. Укажи свою ссылку, если нужен конкретный регион или раздел.</small></fieldset>';
+}
+
 function subscriptions(){
  const x=editing||{};
- const host=x.url?new URL(x.url).hostname:'www.avito.ru';
- const platform=Object.keys(data.platforms).find(p=>host===p||host.endsWith('.'+p))||'avito.ru';
  const formOpen=Boolean(editing)||data.subs.length===0;
- return '<details class="editor" '+(formOpen?'open':'')+'><summary>'+(x.id?'Изменить подборку':'Новая подборка')+'</summary><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Площадка<select name="platform">'+Object.entries(data.platforms).map(([p,[name]])=>'<option value="'+escape(p)+'" '+(p===platform?'selected':'')+'>'+escape(name)+'</option>').join('')+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" title="От 10 минут до суток" required value="'+escape(x.minutes||45)+'"><small>От 10 минут до суток</small></label><div class="wide">'+field('url','Ссылка на региональную или сохранённую выдачу (по желанию)',x.url||'','url')+'</div><fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Можно выбрать несколько значений. Для другой марки со своими моделями добавь условие.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-click="locate">Моё местоположение</button><div class="geo"><div><label for="city">Город</label><input id="city" autocomplete="off" placeholder="Название или регион"></div><label>Широта<input name="lat" type="number" step="any" min="-90" max="90" placeholder="55.7558" value="'+escape(x.lat)+'"></label><label>Долгота<input name="lon" type="number" step="any" min="-180" max="180" placeholder="37.6173" value="'+escape(x.lon)+'"></label><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>При выборе города радиус по умолчанию — 50 км. 0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'number')).join('')+'<button class="primary">Сохранить подборку</button></form></details>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(new URL(s.url).hostname)+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
+ return '<details class="editor" '+(formOpen?'open':'')+'><summary>'+(x.id?'Изменить подборку':'Новая подборка')+'</summary><form data-action="/sub"><input type="hidden" name="id" value="'+(x.id||'')+'">'+field('name','Название',x.name,'text',true)+'<label>Режим<select name="mode">'+opts(['интерес','перепродажа'],x.mode)+'</select></label><label>Проверять каждые, мин<input type="number" name="minutes" min="10" max="1440" step="1" title="От 10 минут до суток" required value="'+escape(x.minutes||45)+'"><small>От 10 минут до суток</small></label>' + sourceFields(x) + '<fieldset class="wide"><legend>Какие автомобили искать</legend><div id="vehicleRows"></div><button type="button" data-click="addVehicle">Добавить условие</button><small>Можно выбрать несколько значений. Для другой марки со своими моделями добавь условие.</small></fieldset><fieldset class="wide"><legend>Радиус поиска</legend><button type="button" data-locate>Моё местоположение</button> <small data-location-status role="status"></small><div class="geo"><div><label for="city">Город</label><input id="city" autocomplete="off" placeholder="Название или регион"></div><input name="lat" type="hidden" value="'+escape(x.lat)+'"><input name="lon" type="hidden" value="'+escape(x.lon)+'"><label>Радиус, км<input name="radius" type="number" min="0" max="20040" step="any" value="'+escape(x.radius||0)+'"></label></div><small>При выборе города радиус по умолчанию — 50 км. 0 — вся выдача. При заданном радиусе нужны координаты в карточке объявления.</small></fieldset>'+[['cap','Потолок цены, ₽'],['target','Цена перепродажи, ₽'],['costs','Работы и прочие расходы, ₽'],['minimum','Минимальная прибыль, ₽']].map(([k,n])=>field(k,n,x[k]||0,'currency')).join('')+'<button class="primary">Сохранить подборку</button></form></details>'+data.subs.map(s=>'<article><div class="row"><h3>'+escape(s.name)+'</h3><span class="badge">'+(s.active?'Активна':'На паузе')+'</span></div><p>'+escape(s.mode)+' · '+escape(Object.keys(subscriptionSources(s)).map(domain=>data.platforms[domain]?.[0]||domain).join(', '))+' · каждые '+escape(s.minutes)+' мин'+(s.radius?' · '+escape(s.radius)+' км':'')+'</p><p class="muted scan-status">'+escape(s.status)+'</p><button data-edit="'+s.id+'">Изменить</button> <button data-toggle="'+s.id+'">'+(s.active?'Пауза':'Возобновить')+'</button></article>').join('');
 }
 function initVehicles(){
  const rows=document.querySelector('#vehicleRows');
@@ -288,14 +331,25 @@ function initVehicles(){
  const rules=JSON.parse(editing?.rules||'[]');
  for(const group of groupRules(rules))rows.append(vehicleRow(group));
  const form=rows.closest('form');
- form.elements.platform.onchange=()=>{form.elements.url.value=''};
+ const sourceLinks=new Map([...form.querySelectorAll('[data-source-link]')].map(label=>[label.dataset.sourceLink,label]));
+ for(const checkbox of form.querySelectorAll('[data-source]')){
+   checkbox.addEventListener('change',()=>{
+     const label=sourceLinks.get(checkbox.dataset.source);
+     label.hidden=!checkbox.checked;
+     label.querySelector('input').disabled=!checkbox.checked;
+   });
+ }
  const city=document.querySelector('#city');
  const cities=Object.keys(data.cities);
  const {lat,lon,radius}=form.elements;
+ const locationStatus=form.querySelector('[data-location-status]');
+ const locate=form.querySelector('[data-locate]');
  city.value=cities.find(name=>data.cities[name][0]===Number(lat.value)&&data.cities[name][1]===Number(lon.value))||'';
+ if(!city.value&&lat.value&&lon.value)locationStatus.textContent='Местоположение сохранено';
  let chosenCity=city.value;
  const chooseCity=name=>{
    chosenCity=city.value=name;
+   locationStatus.textContent='';
    [lat.value,lon.value]=data.cities[name];
    if(Number(radius.value)===0)radius.value=50;
  };
@@ -309,9 +363,22 @@ function initVehicles(){
    const exact=cities.find(name=>searchText(name)===searchText(city.value));
    if(exact)chooseCity(exact);
  };
- for(const coordinate of [lat,lon])coordinate.oninput=()=>{chosenCity=city.value=''};
+ locate.onclick=()=>{
+   if(!navigator.geolocation){fail(Error('Местоположение недоступно. Выбери город.'));return}
+   locate.disabled=true;
+   navigator.geolocation.getCurrentPosition(({coords})=>{
+     chosenCity=city.value='';
+     lat.value=coords.latitude;lon.value=coords.longitude;
+     if(Number(radius.value)===0)radius.value=50;
+     locationStatus.textContent='Местоположение выбрано';
+     locate.disabled=false;
+   },()=>{
+     fail(Error('Местоположение недоступно. Выбери город.'));
+     locate.disabled=false;
+   },{timeout:10000});
+ };
 }
-function quotes(){return '<section><h2>Добавить цену запчасти</h2><form data-action="/quote">'+[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([k,n])=>field(k,n,'','text',true)).join('')+'<label>Деталь<select name="part">'+opts(data.parts)+'</select></label><label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+field('price','Цена за штуку, ₽','','number',true)+field('source','Ссылка на предложение','','url',true)+'<button class="primary">Добавить цену</button></form></section>'+data.quotes.map(q=>'<article><div class="row"><strong>'+escape([q.brand,q.model,q.gen,q.part].join(' · '))+'</strong><b>'+money(q.price)+'</b></div><div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noreferrer">Источник цены ↗</a><button data-del="'+q.id+'">Удалить цену</button></div></article>').join('')}
+function quotes(){return '<section><h2>Добавить цену запчасти</h2><form data-action="/quote">'+[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([k,n])=>field(k,n,'','text',true)).join('')+'<label>Деталь<select name="part">'+opts(data.parts)+'</select></label><label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+field('price','Цена за штуку, ₽','','currency',true)+field('source','Ссылка на предложение','','url',true)+'<button class="primary">Добавить цену</button></form></section>'+data.quotes.map(q=>'<article><div class="row"><strong>'+escape([q.brand,q.model,q.gen,q.part].join(' · '))+'</strong><b>'+money(q.price)+'</b></div><div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noreferrer">Источник цены ↗</a><button data-del="'+q.id+'">Удалить цену</button></div></article>').join('')}
 function access(){return '<section><h2>Пользователи Telegram</h2><button class="primary" data-click="invite">Создать приглашение</button><p id="invite"></p>'+data.members.map(u=>'<p class="row"><span>'+escape(u)+(u===data.uid?' · владелец':'')+'</span>'+(u===data.uid?'':'<button data-revoke="'+escape(u)+'">Отозвать доступ</button>')+'</p>').join('')+'</section>'}
 function selectTab(next){
  tab=next;editing=null;msg.textContent='';draw();
@@ -331,18 +398,18 @@ function draw(){
 }
 function fail(e){msg.textContent=e.message}
 app.onsubmit=async e=>{e.preventDefault();let f=e.target;try{const payload=Object.fromEntries(new FormData(f));
+for(const input of f.querySelectorAll('[data-currency]'))payload[input.name]=input.value.replace(/\s/g,'');
 if(f.dataset.action==='/sub'){
+ const activeLinks=[...f.querySelectorAll('[data-source-link]:not([hidden])')];
+ if(!activeLinks.length)throw Error('Выбери хотя бы одну площадку.');
+ payload.sources=Object.fromEntries(activeLinks.map(label=>[label.dataset.sourceLink,label.querySelector('input').value.trim()]));
  payload.rules=[...f.querySelectorAll('.vehicle')].flatMap(row=>row.rules());
  if(payload.rules.length>40)throw Error('В одной подборке можно сохранить до 40 условий.');
  if(editing){for(const k of ['brand','model','gen'])payload[k]=editing[k]||''}
- if(Number(payload.radius)>0&&(payload.lat===''||payload.lon===''))throw Error('Выбери центр поиска или введи координаты.');
+ if(Number(payload.radius)>0&&(payload.lat===''||payload.lon===''))throw Error('Выбери город или нажми «Моё местоположение».');
 }
 await api(f.dataset.action,payload);editing=null;msg.textContent=f.dataset.action==='/login'?'':'Сохранено';await refresh()}catch(e){fail(e)}};
 app.onchange=e=>{if(e.target.id==='filter'){filter=e.target.value;draw()}if(e.target.id==='mode'){mode=e.target.value;draw()}};
-app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="locate"){
- const form=e.target.closest('form');
- if(!navigator.geolocation)throw Error('Геолокация недоступна. Введи координаты.');
- navigator.geolocation.getCurrentPosition(pos=>{form.elements.lat.value=pos.coords.latitude.toFixed(5);form.elements.lon.value=pos.coords.longitude.toFixed(5);form.querySelector('#city').value=''},()=>fail(Error('Координаты недоступны. Выбери город или введи точку вручную.')),{timeout:10000});
-}else if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
+app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
 exit.onclick=async()=>{try{await api('/logout',{});tab='Отчёты';editing=null;msg.textContent='';login()}catch(e){fail(e)}};
 refresh().catch(e=>{if(data||e.message!=='Требуется вход')fail(e)});
