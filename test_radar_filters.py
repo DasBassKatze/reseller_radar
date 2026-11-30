@@ -135,6 +135,29 @@ class RadarFiltersTest(unittest.TestCase):
         self.assertIn('429',status)
         self.assertEqual({url for url, in self.db.execute("select url from item where state='ok'")},cards)
 
+    def test_439_pauses_platform_across_subscriptions_and_honors_retry_after(self):
+        avito = 'https://www.avito.ru/rossiya/avtomobili'
+        listing = 'https://www.avito.ru/rossiya/avtomobili/ford_123'
+        self.db.executemany("insert into sub(id,uid,url) values(?,'1',?)", [(1,avito),(2,avito)])
+        row_a = (1,'интерес','Ford',avito,0,0,0,0)
+        row_b = (2,'интерес','Ford',avito,0,0,0,0)
+        cooldowns = {}
+
+        def fetch(url):
+            if url == listing:
+                raise radar.HTTPError(url,439,'HTTP 439',{'Retry-After':'3600'},None)
+            page = radar.Page()
+            page.links = [listing]
+            return page
+
+        with patch.object(radar,'fetch',side_effect=fetch) as mocked_fetch, patch.object(radar.time,'sleep'), patch.object(radar.time,'time',return_value=1000):
+            with self.assertRaisesRegex(ValueError,'Авито — HTTP 439'):
+                radar.scan(self.db,row_a,'',{},cooldowns=cooldowns)
+            self.assertEqual(cooldowns['avito.ru'],(4600,439))
+            with self.assertRaisesRegex(ValueError,'HTTP 439. Пауза'):
+                radar.scan(self.db,row_b,'',{},cooldowns=cooldowns)
+            self.assertEqual(mocked_fetch.call_count,2)
+
     def test_dns_rejection(self):
         with patch.object(radar.socket,'getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), self.assertRaises(ValueError):
             radar.MarketConnection('www.avito.ru').connect()

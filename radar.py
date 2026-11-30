@@ -20,6 +20,8 @@ from contextlib import closing
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from getpass import getpass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -409,27 +411,52 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now, *, t
             db.execute("insert into price_history values(?,?,?)",(item_id,price,now))
 
 
-def scan(db, row, key, search_pages, revision=None):
+def retry_time(headers, now):
+    value = (headers.get("Retry-After") or "").strip() if headers is not None else ""
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        return now + int(value)
+    try:
+        retry_after = parsedate_to_datetime(value)
+        if retry_after.tzinfo is None:
+            retry_after = retry_after.replace(tzinfo=timezone.utc)
+        retry_at = retry_after.timestamp()
+        if retry_at > now:
+            return retry_at
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return now + 30 * 60
+
+
+def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
     vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
         return "Подборка изменилась"
     rules = json.loads(vehicle[4])
     sources = json.loads(vehicle[9]) or {site(row[3]): row[3]}
     scan_log.debug("Источники подборки id=%s: %s", row[0], ", ".join(sources))
-    if len(sources) == 1:
-        platform, url = next(iter(sources.items()))
-        return scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
-
+    if cooldowns is None:
+        cooldowns = {}
     statuses = []
     successful = False
     for platform, url in sources.items():
-        try:
-            status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
-            successful = True
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
-            status = str(exc)[:160]
-        statuses.append(f"{PLATFORMS[platform][0]} — {status}")
+        name = PLATFORMS[platform][0]
+        retry_at, code = cooldowns.get(platform, (0, None))
+        if retry_at <= time.time():
+            try:
+                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
+                statuses.append(status if len(sources) == 1 else f"{name} — {status}")
+                successful = True
+                continue
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
+                code = getattr(exc, "code", None)
+                if code not in (429, 439):
+                    statuses.append(f"{name} — {str(exc)[:160]}")
+                    continue
+                retry_at = retry_time(exc.headers, time.time())
+                cooldowns[platform] = (retry_at, code)
+        retry_label = datetime.fromtimestamp(retry_at, timezone.utc).strftime("%d.%m %H:%M UTC")
+        statuses.append(f"{name} — HTTP {code}. Пауза до {retry_label}")
     summary = "\n".join(statuses)
     if not successful:
         raise ValueError(summary)
@@ -454,8 +481,10 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                 feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
         except (OSError,ValueError,http.client.HTTPException) as exc:
             scan_log.debug("Ошибка загрузки выдачи id=%s domain=%s %s", sid, platform, failure_context(exc))
+            if getattr(exc, "code", None) in (429, 439):
+                raise
             feed_errors.append(str(exc)[:100])
-            if getattr(exc,"code",None) in (403,429):
+            if getattr(exc, "code", None) == 403:
                 break
     if not pages:
         raise ValueError("; ".join(dict.fromkeys(feed_errors))[:160] or "Нет доступных карточек")
@@ -486,7 +515,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                         card+=f"\nДо точки поиска: {km:.1f} км по прямой."
         except Exception as exc:
             scan_log.debug("Ошибка карточки id=%s domain=%s %s", sid, platform, failure_context(exc))
-            if getattr(exc, "code", None) in (403,429):
+            if getattr(exc, "code", None) in (403, 429, 439):
                 raise
             errors += 1
             if errors >= 4:
@@ -504,6 +533,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
 
 def worker(key):
     db = connect()
+    cooldowns = {}
     while True:
         now=time.time()
         batch=db.execute("select id,mode,name,url,cap,target,costs,minimum,minutes,revision,failures from sub where active=1 and due<=? order by due",(now,)).fetchall()
@@ -513,7 +543,7 @@ def worker(key):
             failures=0
             scan_log.info("Начат опрос подборки id=%s", row[0])
             try:
-                status=scan(db,row,key,search_pages,revision)
+                status=scan(db,row,key,search_pages,revision,cooldowns=cooldowns)
             except Exception as exc:
                 failures=old_failures+1
                 scan_log.warning("Опрос не завершён id=%s attempt=%s %s", row[0], failures, failure_context(exc))
