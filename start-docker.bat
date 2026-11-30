@@ -3,7 +3,7 @@ cd /d "%~dp0"
 docker compose build || goto error
 docker compose run --rm --no-deps radar python /app/radar.py --setup || goto error
 docker compose up -d || goto error
-echo ListingRadar started. Open the address from /web in Telegram.
+echo ResellerRadar started. Open the address from /web in Telegram.
 pause
 exit /b 0
 :error

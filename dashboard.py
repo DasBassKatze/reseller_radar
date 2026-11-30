@@ -1,4 +1,5 @@
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -6,9 +7,51 @@ from contextlib import closing
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from filters import CATALOG, CITIES, GENERATIONS, PLATFORMS, POPULAR, criteria, point
 from repairs import PARTS, QUAL, cartext
+
+web_log = logging.getLogger("radar.web")
+
+def listing_page(db, uid, query, site):
+    def value(key):
+        return query.get(key, [''])[0].strip()
+
+    def source(url):
+        try:
+            return site(url)
+        except ValueError:
+            return ''
+
+    db.row_factory = sqlite3.Row
+    db.create_function('listing_source', 1, source, deterministic=True)
+    db.create_function('fold_text', 1, str.casefold, deterministic=True)
+    conditions = ['sub.uid=?']
+    params = [uid]
+    for key, column in (('platform','listing_source(item.url)'), ('status','item.state'), ('sub','sub.id')):
+        selected = value(key)
+        if selected:
+            conditions.append(column+'=?')
+            params.append(int(selected) if key=='sub' else selected)
+    if term := value('q')[:120]:
+        conditions.append("instr(fold_text(coalesce(nullif(item.title,''),item.card)),?)>0")
+        params.append(term.casefold())
+    where = ' from item join sub on sub.id=item.sid where '+' and '.join(conditions)
+    page_size = 24
+    count = db.execute('select count(*)'+where, params).fetchone()[0]
+    pages = max(1, (count+page_size-1)//page_size)
+    page = max(1, min(int(value('page') or 1), pages))
+    records = db.execute("""select item.rowid as item_id,item.url,item.state,item.title,item.description,
+                                   item.price,item.card,item.checked,sub.name,listing_source(item.url) as platform"""
+                         +where+' order by item.rowid desc limit ? offset ?',
+                         (*params,page_size,(page-1)*page_size))
+    listings = [dict(record) for record in records]
+    for listing in listings:
+        listing['history'] = [list(row) for row in db.execute(
+            'select price,observed from price_history where item_id=? order by observed desc,rowid desc limit 10',
+            (listing.pop('item_id'),))]
+    return {'listings':listings, 'total':count, 'page':page, 'pages':pages}
+
 
 def start_web(cfg,connect,site,issue,redeem,digest):
     public=cfg.get('web_url','http://127.0.0.1:8787').rstrip('/')
@@ -24,6 +67,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
         slots=threading.BoundedSemaphore(24)
         def process_request(self,request,address):
             if not self.slots.acquire(blocking=False):
+                web_log.warning("Лимит одновременных веб-запросов")
                 self.shutdown_request(request)
                 return
             request.settimeout(12)
@@ -34,7 +78,23 @@ def start_web(cfg,connect,site,issue,redeem,digest):
             finally:
                 self.slots.release()
 
+        def handle_error(self,request,address):
+            web_log.debug("HTTP-соединение закрыто с ошибкой")
+
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            self.started = time.monotonic()
+            super().handle_one_request()
+
+        def log_request(self,code='-',size='-'):
+            route = getattr(self,'path','').partition('?')[0]
+            supported = {'/','/data','/listings','/radar.js','/radar.css','/garage.webp','/login','/logout',
+                         '/sub','/toggle','/quote','/delquote','/invite','/revoke'}
+            method = self.command if self.command in ('GET','POST') else 'other'
+            level = logging.WARNING if isinstance(code,int) and code >= 500 else logging.DEBUG
+            web_log.log(level,"HTTP method=%s route=%s status=%s elapsed_ms=%d",
+                        method,route if route in supported else 'other',code,(time.monotonic()-self.started)*1000)
+
         def log_message(self,*args):
             pass
 
@@ -108,6 +168,10 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         return self.respond(401,{'error':'Требуется вход'})
                     uid=row[0]
                     admin=bool(db.execute("select 1 from config where key='owner' and value=?",(uid,)).fetchone())
+                    if not post and urlsplit(self.path).path=='/listings':
+                        query = parse_qs(urlsplit(self.path).query, max_num_fields=12)
+                        result = listing_page(db, uid, query, site)
+                        return self.respond(200, result)
                     if not post and self.path=='/data':
                         db.row_factory=sqlite3.Row
                         def rows(sql):
@@ -211,8 +275,10 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                     return self.respond(200,{})
             except (ValueError,TypeError,OverflowError):
                 self.respond(400,{'error':'Проверьте заполненные поля, суммы и адрес ссылки'})
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
+                web_log.error("Ошибка SQLite type=%s code=%s",type(exc).__name__,getattr(exc,"sqlite_errorcode",None))
                 self.respond(503,{'error':'База временно занята'})
     server=Server((cfg.get('web_host','127.0.0.1'),int(cfg.get('web_port',8787))),Handler)
+    web_log.info("Веб-кабинет запущен port=%s",server.server_port)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     return server

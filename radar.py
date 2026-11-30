@@ -19,6 +19,7 @@ import tempfile
 from contextlib import closing
 import threading
 import time
+import traceback
 from getpass import getpass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -29,8 +30,27 @@ ROOT = Path(__file__).resolve().parent
 os.chdir(os.environ.get("RADAR_DATA",ROOT))
 os.umask(0o077)
 CONF = Path("settings.json")
-LOG = logging.handlers.RotatingFileHandler("radar.log", maxBytes=500000, backupCount=3, encoding="utf8")
-logging.basicConfig(level=logging.INFO, handlers=[LOG], format="%(asctime)s %(message)s")
+LOG = logging.handlers.RotatingFileHandler("radar.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+log_level = os.getenv("RADAR_LOG_LEVEL", "INFO").upper()
+levels = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
+handlers = [LOG]
+if sys.stderr is not None:
+    handlers.append(logging.StreamHandler())
+logging.basicConfig(level=levels.get(log_level, logging.INFO), handlers=handlers,
+                    format="%(asctime)s %(levelname)-8s %(name)s %(message)s")
+service_log = logging.getLogger("radar")
+scan_log = logging.getLogger("radar.scan")
+telegram_log = logging.getLogger("radar.telegram")
+
+
+def failure_context(exc):
+    frames = traceback.extract_tb(exc.__traceback__, limit=-3)
+    locations = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames)
+    code = getattr(exc, "code", None)
+    status = f" HTTP={code}" if isinstance(code, int) else ""
+    return f"{type(exc).__name__}{status} {locations}".strip()
+
+
 SITES = {"drom.ru": r"/\d+\.html$", "auto.ru": r"/cars/(?:used|new)/sale/.+/\d+[-\w]*/?$",
          "avito.ru": r"/[^/]+_\d+/?$",
          "farpost.ru": r"/[^/]+/.+?/[\w%-]+-[0-9]{6,}\.html$",
@@ -174,6 +194,7 @@ class MarketConnection(http.client.HTTPSConnection):
 
 def fetch(url):
     domain=site(url)
+    started=time.monotonic()
     for _ in range(4):
         if site(url)!=domain:
             raise ValueError("Перенаправление на другой сайт")
@@ -183,8 +204,9 @@ def fetch(url):
             path=quote(parts.path or "/",safe="/%:@-._~!$&'()*+,;=")
             if parts.query:
                 path+="?"+quote(parts.query,safe="=&%:+-._~!$'()*,;/?@")
-            conn.request("GET",path,headers={"User-Agent":"ListingRadar/1.0","Accept-Language":"ru"})
+            conn.request("GET",path,headers={"User-Agent":"ResellerRadar/1.0","Accept-Language":"ru"})
             response=conn.getresponse()
+            scan_log.debug("Ответ площадки domain=%s status=%s elapsed_ms=%d", domain, response.status, (time.monotonic()-started)*1000)
             if response.status in (301,302,303,307,308) and response.getheader("Location"):
                 url=urljoin(url,response.getheader("Location"))
                 continue
@@ -246,6 +268,10 @@ def vehicle_vin(page):
     return valid.pop() if len(valid) == 1 else ""
 
 
+def seller_description(page):
+    return page.field("description") or page.meta.get("description:full", "")
+
+
 def assess(page, subscription, db, vehicle, key):
     _, mode, name, _, cap, target, costs, minimum = subscription
     if page.unavailable:
@@ -256,7 +282,7 @@ def assess(page, subscription, db, vehicle, key):
     price = listing_price(page)
     if cap and price > cap:
         return "skip", ""
-    desc = page.field("description") or page.meta.get("description:full","")
+    desc = seller_description(page)
     reasons = flags(title + ". " + page.field("documents") + ". " + (desc or page.meta.get("og:description", "")))
     if reasons:
         return "risk", ", ".join(reasons)
@@ -317,7 +343,8 @@ def initialize(db):
             db.execute("alter table item add column retry real default 0")
         item_columns = {r[1] for r in db.execute("pragma table_info(item)")}
         for field, definition in (("price","integer default 0"),("vin","text default ''"),
-                                  ("checked","real default 0"),("price_notice","integer default 0")):
+                                  ("checked","real default 0"),("price_notice","integer default 0"),
+                                  ("title","text default ''"),("description","text default ''")):
             if field not in item_columns:
                 db.execute(f"alter table item add column {field} {definition}")
         db.executescript("""
@@ -352,7 +379,7 @@ def redeem(db,kind,token):
     return row
 
 
-def save_observation(db, sid, link, revision, state, card, price, vin, now):
+def save_observation(db, sid, link, revision, state, card, price, vin, now, *, title="", description=""):
     with db:
         if not db.in_transaction:
             db.execute("begin immediate")
@@ -371,12 +398,13 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now):
             if state not in ("ok","review") or (notice and price >= notice):
                 notice = 0
             db.execute("""update item set state=?,card=?,price=?,vin=coalesce(nullif(?,''),vin),checked=?,
+                          title=coalesce(nullif(?,''),title),description=coalesce(nullif(?,''),description),
                           price_notice=?,sent=?,retry=case when ? then 0 else retry end where rowid=?""",
-                       (state,card,price or old_price,vin,now,notice,sent,requeue,item_id))
+                       (state,card,price or old_price,vin,now,title,description,notice,sent,requeue,item_id))
         else:
             old_price = 0
-            item_id = db.execute("insert into item(sid,url,state,card,price,vin,checked) values(?,?,?,?,?,?,?)",
-                                 (sid,link,state,card,price,vin,now)).lastrowid
+            item_id = db.execute("insert into item(sid,url,state,card,price,vin,checked,title,description) values(?,?,?,?,?,?,?,?,?)",
+                                 (sid,link,state,card,price,vin,now,title,description)).lastrowid
         if price and price != old_price:
             db.execute("insert into price_history values(?,?,?)",(item_id,price,now))
 
@@ -387,6 +415,7 @@ def scan(db, row, key, search_pages, revision=None):
         return "Подборка изменилась"
     rules = json.loads(vehicle[4])
     sources = json.loads(vehicle[9]) or {site(row[3]): row[3]}
+    scan_log.debug("Источники подборки id=%s: %s", row[0], ", ".join(sources))
     if len(sources) == 1:
         platform, url = next(iter(sources.items()))
         return scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
@@ -398,6 +427,7 @@ def scan(db, row, key, search_pages, revision=None):
             status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
             successful = True
         except (OSError, ValueError, http.client.HTTPException) as exc:
+            scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
             status = str(exc)[:160]
         statuses.append(f"{PLATFORMS[platform][0]} — {status}")
     summary = "\n".join(statuses)
@@ -408,6 +438,7 @@ def scan(db, row, key, search_pages, revision=None):
 
 def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     sid = row[0]
+    started=time.monotonic()
     pages=[]
     feed_errors=[]
     for feed in searches(url,rules,platform):
@@ -422,6 +453,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
             else:
                 feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
         except (OSError,ValueError,http.client.HTTPException) as exc:
+            scan_log.debug("Ошибка загрузки выдачи id=%s domain=%s %s", sid, platform, failure_context(exc))
             feed_errors.append(str(exc)[:100])
             if getattr(exc,"code",None) in (403,429):
                 break
@@ -453,14 +485,20 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
                     if km is not None and card:
                         card+=f"\nДо точки поиска: {km:.1f} км по прямой."
         except Exception as exc:
+            scan_log.debug("Ошибка карточки id=%s domain=%s %s", sid, platform, failure_context(exc))
             if getattr(exc, "code", None) in (403,429):
                 raise
             errors += 1
             if errors >= 4:
                 break
             continue
-        save_observation(db,sid,link,vehicle[8],state,card,listing_price(page),vehicle_vin(page),time.time())
+        display_title = page.field("title") or page.meta.get("og:title", "")
+        save_observation(db,sid,link,vehicle[8],state,card,listing_price(page),vehicle_vin(page),time.time(),
+                         title=display_title[:300], description=seller_description(page)[:12000])
         count += 1
+        scan_log.debug("Карточка обработана id=%s domain=%s status=%s", sid, platform, state)
+    scan_log.info("Площадка проверена id=%s domain=%s examined=%s listing_errors=%s feed_errors=%s elapsed_ms=%d",
+                  sid, platform, count, errors, len(feed_errors), (time.monotonic()-started)*1000)
     return f"проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}"
 
 
@@ -473,12 +511,15 @@ def worker(key):
         for entry in batch:
             row,minutes,revision,old_failures=entry[:8],*entry[8:]
             failures=0
+            scan_log.info("Начат опрос подборки id=%s", row[0])
             try:
                 status=scan(db,row,key,search_pages,revision)
             except Exception as exc:
                 failures=old_failures+1
+                scan_log.warning("Опрос не завершён id=%s attempt=%s %s", row[0], failures, failure_context(exc))
                 status=str(exc)[:1000]
             delay=max(minutes*60,min(3600,300*2**min(failures,4)))
+            scan_log.debug("Следующий опрос id=%s delay_s=%s", row[0], delay)
             with db:
                 db.execute("update sub set status=?,failures=?,due=? where id=? and active=1 and revision=?",(time.strftime("%H:%M")+" "+status,failures,time.time()+delay,row[0],revision))
         time.sleep(3)
@@ -530,12 +571,20 @@ def run(cfg):
         if os.environ.get(env_key):
             cfg[field]=os.environ[env_key]
     from dashboard import start_web
+    service_log.info("ResellerRadar запущен level=%s", logging.getLevelName(logging.getLogger().level))
     start_web(cfg,connect,site,issue,redeem,digest)
     threading.Thread(target=worker,args=(cfg.get("brave_key",""),),daemon=True).start()
     def api(method, **params):
         req=Request(f"https://api.telegram.org/bot{cfg['token']}/{method}", data=urlencode(params).encode())
-        with urlopen(req, timeout=25) as resp:
-            return json.load(resp)["result"]
+        started = time.monotonic()
+        try:
+            with urlopen(req, timeout=25) as resp:
+                result = json.load(resp)["result"]
+        except (OSError, ValueError, KeyError) as exc:
+            telegram_log.debug("Ошибка API method=%s %s",method,failure_context(exc))
+            raise
+        telegram_log.debug("API выполнен method=%s elapsed_ms=%d", method, (time.monotonic()-started)*1000)
+        return result
     def setting(key):
         row=db.execute("select value from config where key=?", (key,)).fetchone()
         return row[0] if row else ""
@@ -560,7 +609,7 @@ def run(cfg):
                     try:
                         api("answerCallbackQuery", callback_query_id=callback["id"], text=notice)
                     except OSError:
-                        logging.info("Не удалось подтвердить нажатие в Telegram")
+                        telegram_log.warning("Не удалось подтвердить нажатие в Telegram")
                     if page is not None:
                         title,buttons = subscription_menu(db,uid,page)
                         try:
@@ -614,7 +663,7 @@ def run(cfg):
                     try:
                         send(uid,prefix+("Нужна проверка\n" if state=="review" else "Подходит\n")+card+"\n"+url)
                     except (OSError,ValueError) as exc:
-                        logging.warning("Ошибка доставки: %s",type(exc).__name__)
+                        telegram_log.warning("Доставка отложена item_id=%s %s",rid,failure_context(exc))
                         with db:
                             db.execute("update item set retry=? where rowid=?",(time.time()+300,rid))
                         continue
@@ -622,8 +671,9 @@ def run(cfg):
                         db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
                         if vin:
                             db.execute("insert or replace into vin_delivery values(?,?,?,?)",(uid,vin,price,state))
+                    telegram_log.info("Отчёт доставлен item_id=%s status=%s",rid,state)
         except Exception as exc:
-            logging.warning("Telegram: %s",type(exc).__name__)
+            telegram_log.warning("Опрос Telegram прерван %s",failure_context(exc))
             time.sleep(15)
 
 

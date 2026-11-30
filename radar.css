@@ -120,3 +120,11 @@ code{background:#e8eeea;padding:2px 5px;border-radius:4px;color:#214e47}
 input[aria-invalid=true],select[aria-invalid=true],fieldset[aria-invalid=true]{border-color:#b84640;background:#fff3f1}
 .field-error{display:block;color:#9c312c;font-size:12px;line-height:1.4;font-weight:600}
 fieldset>.field-error{margin-top:8px}
+
+.listing-filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.listing-filters input{flex:1 1 180px}
+.listing-filters select{flex:1 1 135px;width:auto;max-width:250px}
+.listing-count{margin:0 0 12px}
+.pagination{justify-content:center;margin-top:18px}
+.badge.skip{background:#e8edeb;color:#485956;--status:#697a75}
+@media(max-width:700px){.listing-filters select{max-width:none}}

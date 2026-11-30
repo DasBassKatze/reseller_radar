@@ -11,4 +11,4 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 if (Get-ScheduledTask -TaskName ListingRadar -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName ListingRadar }
 Register-ScheduledTask -TaskName ListingRadar -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName ListingRadar
-Write-Host 'ListingRadar started.'
+Write-Host 'ResellerRadar started.'

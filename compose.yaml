@@ -10,8 +10,14 @@ services:
     ports:
       - "${RADAR_BIND:-127.0.0.1}:8787:8787"
     environment:
+      RADAR_LOG_LEVEL: "${RADAR_LOG_LEVEL:-INFO}"
       RADAR_WEB_URL: "${RADAR_WEB_URL:-http://127.0.0.1:8787}"
       RADAR_BRAVE_KEY: "${RADAR_BRAVE_KEY:-}"
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "3"
     volumes:
       - radar_data:/data
 volumes:

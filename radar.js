@@ -1,6 +1,6 @@
 
 const app=document.querySelector('#app'), msg=document.querySelector('#message'), exit=document.querySelector('#exit');
-let data, tab='Отчёты', filter='', mode='', editing=null;
+let data, tab='Объявления', filter='', mode='', editing=null;
 const escape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>Number(v).toLocaleString('ru-RU')+' ₽';
 const statuses={ok:'Подходит',review:'Нужна проверка',risk:'Стоп-признак'};
@@ -44,6 +44,7 @@ app.addEventListener('input',event=>{
 async function api(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{});const res=await r.json();if(!r.ok){if(r.status===401)login();throw Error(res.error||'Ошибка запроса')}return res}
 const navigation=document.querySelector('#navigation');
 function login(){
+ document.title='Вход · ResellerRadar';
  data=null;editing=null;exit.hidden=true;
  navigation.replaceChildren();
  document.body.classList.add('signed-out');
@@ -96,6 +97,61 @@ function report(){
  }
  return '<div class="stats">'+totals+'</div><div class="feed-head"><h2>Лента объявлений</h2>'+filters+'</div>'+body;
 }
+let listingFilters={}, listingPage=1, listingRequest=0;
+function listingsView(){
+ const fields=[
+   ['platform','Все площадки',Object.entries(data.platforms).map(([domain,[label]])=>[domain,label])],
+   ['sub','Все подборки',data.subs.map(sub=>[String(sub.id),sub.name])],
+   ['status','Все статусы',Object.entries(listingStatuses)]
+ ];
+ const selects=fields.map(([name,placeholder,values])=>
+   '<select name="'+name+'" aria-label="'+placeholder+'"><option value="">'+placeholder+'</option>'+
+   values.map(([key,label])=>'<option value="'+escape(key)+'" '+(listingFilters[name]===key?'selected':'')+'>'+escape(label)+'</option>').join('')+'</select>').join('');
+ return '<form class="listing-filters" data-action="listings"><input type="search" name="q" aria-label="Поиск по названию" placeholder="Поиск по названию" maxlength="120" value="'+escape(listingFilters.q)+'">'+selects+
+   '<button class="primary">Найти</button><button type="button" data-click="reset-listings">Сбросить</button></form><div id="listing-results" aria-live="polite"></div>';
+}
+const listingStatuses={...statuses,skip:'Не прошло фильтры'};
+function listingCard(item){
+ const fallback=item.card.split('\n')[0];
+ const prefix=item.name+' · ';
+ const title=item.title||(fallback.startsWith(prefix)?fallback.slice(prefix.length):'Объявление');
+ const platform=data.platforms[item.platform]?.[0]||new URL(item.url).hostname;
+ const stamp=item.checked?new Date(item.checked*1000).toLocaleString('ru-RU'):'';
+ return '<article class="offer"><div class="row"><small>'+escape(platform)+' · '+escape(item.name)+'</small><span class="badge '+item.state+'">'+(listingStatuses[item.state]||'Проверено')+'</span></div>'+
+   '<div class="offer-heading"><h2>'+escape(title)+'</h2><b>'+(item.price?money(item.price):'Цена неизвестна')+'</b></div>'+
+   (stamp?'<small>Проверено '+escape(stamp)+'</small>':'')+'<div class="offer-actions">'+
+   '<a href="'+escape(item.url)+'" target="_blank" rel="noopener noreferrer">Открыть на площадке ↗</a></div>'+
+   '<details><summary>Описание продавца</summary><pre>'+escape(item.description||'Описание появится после успешной проверки карточки.')+'</pre></details>'+
+   (item.card?'<details><summary>Результат проверки</summary><pre>'+escape(item.card)+'</pre></details>':'')+priceHistory(item)+'</article>';
+}
+async function loadListings(page=1){
+ const sequence=++listingRequest;
+ const results=document.querySelector('#listing-results');
+ if(!results)return;
+ results.setAttribute('aria-busy','true');
+ results.innerHTML='<p class="muted">Загружаем объявления…</p>';
+ try{
+   const query=new URLSearchParams({...listingFilters,page});
+   const result=await api('/listings?'+query);
+   if(sequence!==listingRequest||!results.isConnected)return;
+   listingPage=result.page;
+   if(!result.total){
+     const filtered=Object.values(listingFilters).some(Boolean);
+     const heading=filtered?'По этим фильтрам ничего не найдено':data.subs.length?'Ожидаем объявления':'Создай первую подборку';
+     const action=filtered?'<button data-click="reset-listings">Сбросить фильтры</button>':
+       '<button class="primary" data-tab="Подборки">Открыть подборки</button>';
+     results.innerHTML='<section><h2>'+heading+'</h2><div class="offer-actions"></div>'+action+'</section>';
+     return;
+   }
+   const pagination=result.pages>1?'<div class="tools pagination"><button data-listing-page="'+(result.page-1)+'" '+(result.page===1?'disabled':'')+'>← Назад</button><span>Страница '+result.page+' из '+result.pages+'</span><button data-listing-page="'+(result.page+1)+'" '+(result.page===result.pages?'disabled':'')+'>Далее →</button></div>':'';
+   results.innerHTML='<p class="muted listing-count">Найдено: '+result.total+'</p>'+result.listings.map(listingCard).join('')+pagination;
+ }catch(error){
+   if(sequence===listingRequest&&results.isConnected)results.textContent=error.message;
+ }finally{
+   results.removeAttribute('aria-busy');
+ }
+}
+
 const searchText=value=>String(value).toLocaleLowerCase('ru').replaceAll('ё','е').trim();
 const catalogueSort=(a,b)=>a.localeCompare(b,'ru',{numeric:true});
 
@@ -391,14 +447,15 @@ function draw(){
  document.body.classList.remove('signed-out');
  exit.hidden=false;
  document.querySelector('#identity').textContent='Telegram · '+data.uid;
- const tabs=['Отчёты','Подборки','Цены деталей',...(data.admin?['Управление']:[])];
+ const tabs=['Объявления','Отчёты','Подборки','Цены деталей',...(data.admin?['Управление']:[])];
  if(!tabs.includes(tab))tab=tabs[0];
  navigation.innerHTML=tabs.map((name,index)=>'<button aria-current="'+(tab===name?'page':'false')+'" data-tab="'+name+'"><span aria-hidden="true" class="nav-icon n'+index+'"></span>'+name+'</button>').join('');
- app.innerHTML='<div class="page-head"><h1>'+tab+'</h1></div>'+({'Отчёты':report,'Подборки':subscriptions,'Цены деталей':quotes,'Управление':access}[tab])();
+ app.innerHTML='<div class="page-head"><h1>'+tab+'</h1></div>'+({'Объявления':listingsView,'Отчёты':report,'Подборки':subscriptions,'Цены деталей':quotes,'Управление':access}[tab])();
  initVehicles();
+ if(tab==='Объявления')loadListings(listingPage);
  const subscriptionForm=app.querySelector('form[data-action="/sub"]');
  if(subscriptionForm)updateRequiredFields(subscriptionForm);
- document.title=tab+' · ListingRadar';
+ document.title=tab+' · ResellerRadar';
 }
 function updateRequiredFields(form){
  const {mode,target}=form.elements;
@@ -466,6 +523,11 @@ function fail(e){msg.textContent=e.message}
 app.onsubmit=async e=>{
  e.preventDefault();
  const f=e.target;
+ if(f.dataset.action==='listings'){
+   listingFilters=Object.fromEntries(new FormData(f));
+   await loadListings();
+   return;
+ }
  f.dataset.validated='true';
  msg.textContent='';
  const invalid=validateForm(f);
@@ -481,6 +543,6 @@ if(f.dataset.action==='/sub'){
 }
 await api(f.dataset.action,payload);editing=null;msg.textContent=f.dataset.action==='/login'?'':'Сохранено';await refresh()}catch(e){fail(e)}};
 app.onchange=e=>{if(e.target.id==='filter'){filter=e.target.value;draw()}if(e.target.id==='mode'){mode=e.target.value;draw()}};
-app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
-exit.onclick=async()=>{try{await api('/logout',{});tab='Отчёты';editing=null;msg.textContent='';login()}catch(e){fail(e)}};
+app.onclick=async e=>{let d=(e.target.closest("button")||e.target).dataset;try{if(d.listingPage){await loadListings(Number(d.listingPage));document.querySelector('.listing-filters')?.scrollIntoView();return}if(d.click==='reset-listings'){listingFilters={};listingPage=1;draw();return}if(d.status){filter=filter===d.status?"":d.status;draw();return}if(d.click==="reset"){filter=mode="";draw();return}if(d.click==="addVehicle"){document.querySelector("#vehicleRows").append(vehicleRow())}else if(d.tab){tab=d.tab;editing=null;msg.textContent='';draw()}else if(d.edit){editing=data.subs.find(s=>s.id==d.edit);draw();window.scrollTo(0,0)}else if(d.toggle){await api('/toggle',{id:d.toggle});await refresh()}else if(d.del&&confirm('Удалить цену?')){await api('/delquote',{id:d.del});await refresh()}else if(d.revoke&&confirm('Отозвать доступ и отключить подборки пользователя?')){await api('/revoke',{member:d.revoke});await refresh()}else if(d.click==='invite'){document.querySelector('#invite').textContent='Команда для нового пользователя: '+(await api('/invite',{})).invite}else if(d.click==='refresh')await refresh()}catch(e){fail(e)}};
+exit.onclick=async()=>{try{await api('/logout',{});tab='Объявления';listingFilters={};listingPage=1;editing=null;msg.textContent='';login()}catch(e){fail(e)}};
 refresh().catch(e=>{if(data||e.message!=='Требуется вход')fail(e)});
