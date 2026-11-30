@@ -15,6 +15,8 @@ import re
 import secrets
 import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 import threading
 import time
 from getpass import getpass
@@ -547,13 +549,64 @@ def run(cfg):
             time.sleep(15)
 
 
-if __name__=="__main__":
-    if "--setup" in sys.argv:
-        if not CONF.exists():
-            token=getpass("Токен от BotFather (ввод скрыт): ").strip()
-            if not re.fullmatch(r"\d+:[\w-]+",token):
-                sys.exit("Некорректный формат токена")
-            CONF.write_text(json.dumps({"token":token,"pin":secrets.token_hex(8)}),encoding="utf8")
-        print("Отправь своему боту: /start",json.loads(CONF.read_text())["pin"])
+def save_public_settings(settings):
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CONF.parent, prefix=".settings-", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(settings, stream, ensure_ascii=False, indent=2)
+            stream.close()
+            os.replace(temporary, CONF)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def load_settings(db, *, setup=False):
+    try:
+        settings = json.loads(CONF.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        settings = {}
+    except (ValueError, UnicodeError):
+        raise SystemExit("Не удалось прочитать settings.json. Проверьте формат файла.") from None
+    if not isinstance(settings, dict):
+        raise SystemExit("Файл settings.json должен содержать JSON-объект.")
+    had_legacy_fields = "token" in settings or "pin" in settings
+    legacy_token = settings.pop("token", None)
+    legacy_pin = settings.pop("pin", None)
+
+    def credentials():
+        return dict(db.execute("select key,value from config where key in ('telegram_token','telegram_pin')"))
+
+    current = credentials()
+    token = current.get("telegram_token") or legacy_token
+    if not token and setup:
+        token = getpass("Токен от BotFather (ввод скрыт): ").strip()
+    if not token and not setup:
+        raise SystemExit("Токен Telegram отсутствует. Сначала выполните radar.py --setup.")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise SystemExit("Некорректный формат токена Telegram.")
+    pin = legacy_pin if isinstance(legacy_pin, str) and re.fullmatch(r"[0-9a-f]{16}", legacy_pin) else secrets.token_hex(8)
+    with db:
+        db.executemany("insert or ignore into config values(?,?)",
+                       (("telegram_token", token), ("telegram_pin", pin)))
+    current = credentials()
+
+    if had_legacy_fields:
+        save_public_settings(settings)
+    return {**settings, "token": current["telegram_token"], "pin": current["telegram_pin"]}
+
+
+if __name__ == "__main__":
+    setup = "--setup" in sys.argv
+    with closing(connect()) as db:
+        initialize(db)
+        settings = load_settings(db, setup=setup)
+        owner = db.execute("select 1 from config where key='owner'").fetchone()
+    if setup:
+        if owner:
+            print("Токен сохранён в базе. Telegram уже привязан.")
+        else:
+            print("Отправь своему боту: /start", settings["pin"])
     else:
-        run(json.loads(CONF.read_text(encoding="utf8")))
+        run(settings)
