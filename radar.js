@@ -112,7 +112,7 @@ function listingsView(){
  return '<form class="listing-filters" data-action="listings"><input type="search" name="q" aria-label="Поиск по названию" placeholder="Поиск по названию" maxlength="120" value="'+escape(listingFilters.q)+'">'+selects+
    '<button class="primary">Найти</button><button type="button" data-click="reset-listings">Сбросить</button></form><div id="listing-results" aria-live="polite"></div>';
 }
-const listingStatuses={...statuses,skip:'Не прошло фильтры',incomplete:'Данных для проверки не хватило'};
+const listingStatuses={...statuses,incomplete:'Данных для проверки не хватило'};
 function listingGallery(photos){
  if(!photos?.length)return '';
  function picture(src,caption){
