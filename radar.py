@@ -6,6 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
+import rest_app
 from maintenance import HEARTBEAT_MAX_AGE, backup_worker
 from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
 import json
@@ -530,6 +531,45 @@ def save_observation(db, sid, link, revision, state, card, price, vin, now, *, t
             db.execute("insert into price_history values(?,?,?)",(item_id,price,now))
 
 
+def provider_page(record, platform):
+    url = rest_app.text(record, "url", 2049)
+    if not url or len(url) > 2048:
+        return None
+    if url.startswith("http://"):
+        url = "https://" + url[7:]
+    url = url.split("?", 1)[0].split("#", 1)[0]
+    try:
+        if site(url) != platform or not re.search(SITES[platform], urlsplit(url).path):
+            return None
+    except ValueError:
+        return None
+    page = Page(url)
+    brand = rest_app.text(record, "marka")
+    model = rest_app.text(record, "model")
+    year = str(record["year"]) if type(record.get("year")) in (str, int) else ""
+    title = rest_app.text(record, "title") or " ".join(filter(None, (brand, model, year.strip())))
+    page.fields["title"] = [title]
+    page.fields["description"] = [rest_app.text(record, "info" if platform == "auto.ru" else "description", 12000)]
+    region = rest_app.text(record, "region")
+    city = rest_app.text(record, "city") or (region if platform == "auto.ru" else "")
+    page.meta.update(brand=brand, model=model, modelyear=year,
+                     addresslocality=city, addressregion=region, vin=rest_app.text(record, "vin", 50))
+    if type(record.get("price")) in (int, float, str):
+        page.meta["price"] = record["price"]
+    coords = record.get("coords")
+    if isinstance(coords, dict):
+        page.meta.update(latitude=coords.get("lat"), longitude=coords.get("lng"))
+    page.photos = rest_app.images(record)
+    return page
+
+
+def rest_app_client(db):
+    credentials = dict(db.execute("select key,value from config where key in ('rest_app_login','rest_app_token')"))
+    if credentials.get("rest_app_login") and credentials.get("rest_app_token"):
+        return rest_app.RestApp(credentials["rest_app_login"], credentials["rest_app_token"])
+    return None
+
+
 def retry_time(headers, now):
     value = (headers.get("Retry-After") or "").strip() if headers is not None else ""
     if value.isascii() and value.isdigit() and len(value) <= 9:
@@ -547,7 +587,7 @@ def retry_time(headers, now):
 
 
 def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoint=None):
-    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls,ranges from sub where id=?",(row[0],)).fetchone()
+    vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls,ranges,minutes from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
         return "Подборка изменилась"
     rules = json.loads(vehicle[4])
@@ -557,19 +597,24 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoin
         cooldowns = {}
     statuses = []
     successful = False
+    provider = rest_app_client(db)
     for platform, url in sources.items():
         name = PLATFORMS[platform][0]
-        retry_at, code = cooldowns.get(platform, (0, None))
+        provider_scope = rest_app.scope(platform, url) if provider else None
+        cooldown_key = platform if provider_scope is None else "rest-app:" + platform
+        if provider_scope is not None:
+            name += " (Rest-App)"
+        retry_at, code = cooldowns.get(cooldown_key, (0, None))
         if retry_at <= time.time():
-            previously_blocked = platform in cooldowns
+            previously_blocked = cooldown_key in cooldowns
             try:
-                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, checkpoint=checkpoint)
+                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, checkpoint=checkpoint, provider=provider, provider_scope=provider_scope)
                 statuses.append(status if len(sources) == 1 else f"{name} — {status}")
                 successful = True
                 if previously_blocked:
                     with db:
-                        db.execute("delete from config where key=?", ("cooldown:"+platform,))
-                    del cooldowns[platform]
+                        db.execute("delete from config where key=?", ("cooldown:"+cooldown_key,))
+                    del cooldowns[cooldown_key]
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
@@ -581,11 +626,11 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoin
                 reason = "страница проверки доступа" if code == "challenge" else f"HTTP {code}"
                 with db:
                     db.execute("insert or replace into config values(?,?)",
-                               ("cooldown:"+platform,json.dumps([retry_at,code])))
+                               ("cooldown:"+cooldown_key,json.dumps([retry_at,code])))
                     if not previously_blocked:
                         db.execute("insert into alerts(message) values(?)",
                                    (f"{name}: {reason}. Опрос приостановлен до {datetime.fromtimestamp(retry_at, timezone.utc):%d.%m %H:%M UTC}.",))
-                cooldowns[platform] = (retry_at, code)
+                cooldowns[cooldown_key] = (retry_at, code)
         retry_label = datetime.fromtimestamp(retry_at, timezone.utc).strftime("%d.%m %H:%M UTC")
         reason = "страница проверки доступа" if code == "challenge" else f"HTTP {code}"
         statuses.append(f"{name} — {reason}. Пауза до {retry_label}")
@@ -595,49 +640,96 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoin
     return summary
 
 
-def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, checkpoint=None):
+def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, checkpoint=None, provider=None, provider_scope=None):
     sid = row[0]
     ranges = json.loads(vehicle[10]) if vehicle[10] is not None else None
     started=time.monotonic()
     queued = [link for (link,) in db.execute("select url from item where sid=? and recheck=1 order by checked", (sid,))
               if site(link)==platform][:5]
-    pages=[]
-    feed_errors=[]
-    for feed in searches(url,rules,platform):
-        if checkpoint:
-            checkpoint()
-        try:
-            if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
-                pages.append([feed])
+    api_pages = {}
+    truncated = False
+    feed_errors = []
+    if provider_scope is not None:
+        region, term, category = provider_scope
+        end = int(time.time() // 60) * 60
+        cache_key = (platform, category, term, vehicle[11], end)
+        if cache_key not in search_pages:
+            search_pages[cache_key] = provider.feed(platform, category, term, vehicle[11], end, checkpoint)
+        records, truncated = search_pages[cache_key]
+        if any(rest_app.demo(record) for record in records):
+            raise ValueError("Rest-App: тестовый доступ скрывает ссылки и подменяет цены. Карточки не сохранены.")
+        valid_links = 0
+        for record in records:
+            page = provider_page(record, platform)
+            if page is None:
                 continue
-            if feed not in search_pages:
-                search_pages[feed]=links(fetch(feed),feed)
-            if search_pages[feed]:
-                pages.append(search_pages[feed])
-            else:
-                feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
-        except (OSError,ValueError,http.client.HTTPException) as exc:
-            scan_log.debug("Ошибка загрузки выдачи id=%s domain=%s %s", sid, platform, failure_context(exc))
-            if isinstance(exc, MarketplaceChallenge) or getattr(exc, "code", None) in (403, 429, 439):
-                raise
-            feed_errors.append(str(exc)[:100])
-    if not pages and not queued:
-        raise ValueError("; ".join(dict.fromkeys(feed_errors))[:160] or "Нет доступных карточек")
-    urls=list(dict.fromkeys(u for group in zip_longest(*pages) for u in group if u))
-    checked = {link: seen for link, seen in db.execute("select url,checked from item where sid=?", (sid,))}
-    new_links = [link for link in urls if link not in checked][:15]
-    old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
+            valid_links += 1
+            path = urlsplit(page.url).path
+            if platform == "auto.ru" and not path.startswith("/cars/used/sale/"):
+                continue
+            if platform == "avito.ru" and region != "rossiya" and path.split("/")[1] != region:
+                continue
+            api_pages.setdefault(page.url, page)
+        urls = list(api_pages)
+        if records and not valid_links:
+            raise ValueError("Rest-App: лента содержит записи без подходящих ссылок на оригинал.")
+        candidates = list(dict.fromkeys(queued + urls))
+    else:
+        pages=[]
+        for feed in searches(url,rules,platform):
+            if checkpoint:
+                checkpoint()
+            try:
+                if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
+                    pages.append([feed])
+                    continue
+                if feed not in search_pages:
+                    search_pages[feed]=links(fetch(feed),feed)
+                if search_pages[feed]:
+                    pages.append(search_pages[feed])
+                else:
+                    feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
+            except (OSError,ValueError,http.client.HTTPException) as exc:
+                scan_log.debug("Ошибка загрузки выдачи id=%s domain=%s %s", sid, platform, failure_context(exc))
+                if isinstance(exc, MarketplaceChallenge) or getattr(exc, "code", None) in (403, 429, 439):
+                    raise
+                feed_errors.append(str(exc)[:100])
+        if not pages and not queued:
+            raise ValueError("; ".join(dict.fromkeys(feed_errors))[:160] or "Нет доступных карточек")
+        urls=list(dict.fromkeys(u for group in zip_longest(*pages) for u in group if u))
+        checked = {link: seen for link, seen in db.execute("select url,checked from item where sid=?", (sid,))}
+        new_links = [link for link in urls if link not in checked][:15]
+        old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
+        candidates = list(dict.fromkeys(queued + new_links + old_links))[:30]
+    known_links = {link for (link,) in db.execute("select url from item where sid=?", (sid,))} if provider_scope is not None else set()
     count = errors = missing_geo = 0
-    for link in list(dict.fromkeys(queued + new_links + old_links))[:30]:
+    unavailable_rechecks = 0
+    for link in candidates:
         if checkpoint:
             checkpoint()
-        time.sleep(3)
         try:
-            page=fetch(link)
+            if provider_scope is None:
+                time.sleep(3)
+                page = fetch(link)
+            elif link in api_pages:
+                page = api_pages[link]
+            elif platform == "avito.ru":
+                identifier = re.search(r"_(\d+)/?$", urlsplit(link).path)
+                record = provider.avito_card(identifier[1]) if identifier else None
+                page = provider_page(record, platform) if record and not rest_app.demo(record) else None
+            else:
+                page = None
+            if page is None:
+                with db:
+                    db.execute("update item set recheck=0 where sid=? and url=?", (sid,link))
+                unavailable_rechecks += 1
+                continue
             display_title = page.field("title") or page.meta.get("og:title", "")
             if not display_title or re.search(r"captcha|капча|доступ ограничен|проверка браузера|access denied", display_title, re.I):
                 raise ValueError("Карточка недоступна")
             car = select_car(vehicle_title(page), rules)
+            if provider_scope is not None and car is None and link not in known_links:
+                continue
             km = None
             approximate = False
             state, card = "skip", "Марка, модель или поколение не совпали с выбранными."
@@ -662,6 +754,8 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
                     if km is not None and card:
                         basis = "примерно, по центру города" if approximate else "по прямой"
                         card += f"\nДо точки поиска: {km:.1f} км ({basis})."
+        except sqlite3.Error:
+            raise
         except Exception as exc:
             scan_log.debug("Ошибка карточки id=%s domain=%s %s", sid, platform, failure_context(exc))
             if isinstance(exc, MarketplaceChallenge) or getattr(exc, "code", None) in (403, 429, 439):
@@ -680,7 +774,10 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
         scan_log.debug("Карточка обработана id=%s domain=%s status=%s", sid, platform, state)
     scan_log.info("Площадка проверена id=%s domain=%s examined=%s listing_errors=%s feed_errors=%s elapsed_ms=%d",
                   sid, platform, count, errors, len(feed_errors), (time.monotonic()-started)*1000)
-    return f"проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}"
+    source = "Rest-App · " if provider_scope is not None else ""
+    limit = ", достигнут лимит страниц, выдача неполная" if truncated else ""
+    rechecks = f", недоступно для повторной проверки {unavailable_rechecks}" if unavailable_rechecks else ""
+    return f"{source}проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}{limit}{rechecks}"
 
 
 def worker_cycle(db, key, cooldowns, checkpoint):
@@ -731,7 +828,7 @@ def worker(key, progress=None):
                 db = connect()
                 cooldowns = {key[9:]:json.loads(value) for key,value in
                              db.execute("select key,value from config where key like 'cooldown:%'")
-                             if key[9:] in PLATFORMS}
+                             if key[9:] in PLATFORMS or key[9:] in {"rest-app:" + platform for platform in rest_app.FEEDS}}
                 last_write = 0
             worker_cycle(db, key, cooldowns, checkpoint)
             checkpoint(force=True)
@@ -972,7 +1069,55 @@ def load_settings(db, *, setup=False):
     return {**settings, "token": current["telegram_token"], "pin": current["telegram_pin"]}
 
 
+def rest_app_command(action):
+    with closing(connect()) as db:
+        initialize(db)
+        if action == "--setup-rest-app":
+            login = input("Логин Rest-App: ").strip()
+            token = getpass("Токен Rest-App (ввод скрыт): ").strip()
+            if "@" not in login or not token or len(login) > 254 or len(token) > 512:
+                raise SystemExit("Проверьте логин и токен Rest-App.")
+            with db:
+                db.executemany("insert or replace into config values(?,?)",
+                               (("rest_app_login", login), ("rest_app_token", token)))
+            print("Доступ Rest-App сохранён в базе.")
+            return 0
+        if action == "--disable-rest-app":
+            with db:
+                db.execute("delete from config where key in ('rest_app_login','rest_app_token')")
+            print("Доступ Rest-App удалён из базы.")
+            return 0
+        provider = rest_app_client(db)
+    if provider is None:
+        raise SystemExit("Сначала выполните radar.py --setup-rest-app.")
+    failed = False
+    for label, platform, category in (("Авито · автомобили", "avito.ru", 9),
+                                      ("Авито · запчасти", "avito.ru", 10),
+                                      ("Авто.ру · автомобили", "auto.ru", None)):
+        params = {"last_m": 30, "limit": 5}
+        if category is not None:
+            params["category_id"] = category
+        try:
+            records = provider.request(rest_app.FEEDS[platform], **params)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            detail = str(exc) if isinstance(exc, (ValueError, HTTPError)) else type(exc).__name__
+            print(f"{label} — {detail}")
+            failed = True
+            continue
+        pages = [page for record in records if not rest_app.demo(record) and (page := provider_page(record, platform))]
+        samples = sum(rest_app.demo(record) for record in records)
+        descriptions = sum(bool(rest_app.text(record, "info" if platform == "auto.ru" else "description", 12000))
+                           for record in records)
+        photo_rows = sum(bool(rest_app.images(record)) for record in records)
+        print(f"{label} — записей {len(records)}, с описанием {descriptions}, с фото {photo_rows}, "
+              f"со ссылкой на площадку и ценой {sum(bool(listing_price(page)) for page in pages)}, демо {samples}")
+        failed |= not records or len(pages) + samples != len(records)
+    return int(failed)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] in ("--setup-rest-app", "--test-rest-app", "--disable-rest-app"):
+        raise SystemExit(rest_app_command(sys.argv[1]))
     setup = "--setup" in sys.argv
     with closing(connect()) as db:
         initialize(db)

@@ -17,7 +17,7 @@ PLATFORMS = {
 PHOTO_HOSTS = {
     'avito.ru': ('avito.st',),
     'drom.ru': ('auto.drom.ru', 'dromstatic.ru'),
-    'auto.ru': ('avatars.mds.yandex.net', 'autoru.ru'),
+    'auto.ru': ('avatars.mds.yandex.net', 'autoru.ru', 'photo.auto.ru'),
     'farpost.ru': ('crcdn.pro', 'farpost.ru'),
     'youla.ru': ('youla.io', 'youla.ru'),
 }
