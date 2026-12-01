@@ -1,3 +1,5 @@
+import csv
+import io
 import hashlib
 import hmac
 import json
@@ -89,6 +91,76 @@ def part_rows(db, uid, term='', vin=''):
     return [dict(row) for row in db.execute(sql+" order by created desc,rowid desc limit 100",params)]
 
 
+PART_INSERT = """insert into quote(uid,brand,model,gen,part,price,source,created,description,article,analogs,vin_key)
+                 values(?,?,?,?,?,?,?,?,?,?,?,?)"""
+PART_CONFLICT = " on conflict(uid,brand,model,gen,part,source)"
+CSV_COLUMNS = {'brand','model','gen','part','price','source'}
+CSV_OPTIONAL = {'qual','vin','description','article','analogs'}
+
+
+def part_values(db, uid, args, created):
+    def field(name, limit=120):
+        value = args.get(name, '')
+        if not isinstance(value, str) or len(value) > limit or '\x00' in value:
+            raise ValueError(f'Некорректное поле {name}.')
+        return value.strip()
+
+    car = [cartext(field(name)) for name in ('brand','model','gen')]
+    part = field('part')
+    qualifiers = field('qual').split()
+    if not all(car) or part not in PARTS or any(value not in QUAL for value in qualifiers):
+        raise ValueError('Проверь марку, модель, поколение, название детали и расположение.')
+    price = ''.join(field('price').split())
+    if not re.fullmatch(r'[0-9]{1,13}',price) or not 0 < int(price) <= 10**12:
+        raise ValueError('Укажи целую цену от 1 до 1 000 000 000 000 ₽.')
+    source = field('source',1500)
+    address = urlsplit(source)
+    if (address.scheme!='https' or not address.hostname or address.username is not None
+            or any(c.isspace() or c=='\\' or ord(c)<32 for c in source)):
+        raise ValueError('Укажи HTTPS-ссылку на предложение.')
+    part = ' '.join([part]+[key for key in QUAL if key in qualifiers])
+    analogs = list(dict.fromkeys(code.strip() for code in re.split(r'[,\n;]+',field('analogs',800)) if code.strip()))
+    if len(analogs)>15 or any(len(code)>80 for code in analogs):
+        raise ValueError('Укажи до 15 аналогов, по 80 символов каждый.')
+    vin = field('vin',17)
+    key = part_vin_key(db,uid,vin) if vin else ''
+    return (uid,*car,part,int(price),source,created,field('description',1000),field('article',80),
+            json.dumps(analogs,ensure_ascii=False),key)
+
+
+def import_parts(db, uid, payload):
+    if not isinstance(payload,str) or not 0 < len(payload.encode('utf-8')) <= 131072:
+        raise ValueError('Выбери CSV в UTF-8 размером до 128 КБ.')
+    stream = io.StringIO(payload.lstrip('\ufeff'),newline='')
+    delimiter = ';' if ';' in stream.readline() else ','
+    stream.seek(0)
+    reader = csv.reader(stream,delimiter=delimiter,strict=True)
+    parsed = []
+    created = time.time()
+    try:
+        headers = [field.strip().lower() for field in next(reader,[])]
+        if (len(set(headers)) != len(headers) or not CSV_COLUMNS <= set(headers)
+                or set(headers) - (CSV_COLUMNS | CSV_OPTIONAL)):
+            raise ValueError('Проверь заголовок CSV по шаблону и убери повторяющиеся или неизвестные столбцы.')
+        for row in reader:
+            if not row or not any(cell.strip() for cell in row):
+                continue
+            if len(parsed) >= 500:
+                raise ValueError('В одном файле может быть до 500 записей.')
+            if len(row) != len(headers):
+                raise ValueError(f'Строка {reader.line_num}: число столбцов не совпадает с заголовком.')
+            try:
+                parsed.append(part_values(db,uid,dict(zip(headers,row)),created))
+            except ValueError as exc:
+                raise ValueError(f'Строка {reader.line_num}: {exc}') from None
+    except csv.Error:
+        raise ValueError(f'Строка {reader.line_num}: нарушен формат CSV.') from None
+    if not parsed:
+        raise ValueError('В CSV нет записей.')
+    added = db.executemany(PART_INSERT+PART_CONFLICT+" do nothing",parsed).rowcount
+    return {'added':added,'duplicates':len(parsed)-added}
+
+
 def start_web(cfg,connect,site,issue,redeem,digest):
     public=cfg.get('web_url','http://127.0.0.1:8787').rstrip('/')
     origin=urlsplit(public)
@@ -125,7 +197,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
         def log_request(self,code='-',size='-'):
             route = getattr(self,'path','').partition('?')[0]
             supported = {'/','/data','/listings','/radar.js','/radar.css','/garage.webp','/login','/logout',
-                         '/sub','/recheck','/toggle','/parts-search','/quote','/delquote','/invite','/revoke'}
+                         '/sub','/recheck','/toggle','/parts-search','/parts-import','/quote','/delquote','/invite','/revoke'}
             method = self.command if self.command in ('GET','POST') else 'other'
             level = logging.WARNING if isinstance(code,int) and code >= 500 else logging.DEBUG
             web_log.log(level,"HTTP method=%s route=%s status=%s elapsed_ms=%d",
@@ -171,7 +243,8 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                     if self.headers.get('Origin')!=public or self.headers.get('Content-Type','').split(';')[0]!='application/json':
                         return self.respond(403,{'error':'Недопустимый запрос'})
                     size=int(self.headers.get('Content-Length',0))
-                    if not 0<size<=16384:
+                    max_size = 262144 if self.path=='/parts-import' else 16384
+                    if not 0<size<=max_size:
                         raise ValueError('Недопустимый размер запроса')
                     args=json.loads(self.rfile.read(size))
                     if not isinstance(args,dict):
@@ -313,31 +386,25 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         except ValueError as exc:
                             return self.respond(400,{'error':str(exc)})
                         return self.respond(200,{'quotes':result})
-                    elif self.path=='/quote':
-                        car=[cartext(val(k)) for k in ('brand','model','gen')]
-                        part=val('part')
-                        extra=val('qual').split()
-                        source=val('source',1500)
-                        u=urlsplit(source)
-                        if not all(car) or part not in PARTS or any(x not in QUAL for x in extra) or not number('price') or u.scheme!='https' or not u.hostname or u.username is not None or any(c.isspace() or c=='\\' for c in source):
-                            raise ValueError('Проверьте автомобиль, деталь, цену и HTTPS-ссылку')
-                        part=' '.join([part]+[q for q in QUAL if q in extra])
-                        article = val('article',80)
-                        analogs = list(dict.fromkeys(code.strip() for code in re.split(r'[,\n;]+',val('analogs',800)) if code.strip()))
-                        if len(analogs)>15 or any(len(code)>80 for code in analogs):
-                            return self.respond(400,{'error':'Укажи до 15 аналогов, по 80 символов каждый.'})
+                    elif self.path=='/parts-import':
                         try:
-                            vin = val('vin',17)
-                            vin_key = part_vin_key(db,uid,vin) if vin else ''
+                            result = import_parts(db,uid,args.get('csv'))
                         except ValueError as exc:
                             return self.respond(400,{'error':str(exc)})
-                        db.execute("""insert into quote(uid,brand,model,gen,part,price,source,created,description,article,analogs,vin_key)
-                                      values(?,?,?,?,?,?,?,?,?,?,?,?)
-                                      on conflict(uid,brand,model,gen,part,source) do update set
-                                      price=excluded.price,created=excluded.created,description=excluded.description,
-                                      article=excluded.article,analogs=excluded.analogs,
-                                      vin_key=coalesce(nullif(excluded.vin_key,''),quote.vin_key)""",
-                                   (uid,*car,part,number('price'),source,time.time(),val('description',1000),article,json.dumps(analogs,ensure_ascii=False),vin_key))
+                        db.commit()
+                        return self.respond(200,result)
+                    elif self.path=='/quote':
+                        try:
+                            # Older clients may send a numeric price instead of a string.
+                            if type(args.get('price')) is int:
+                                args['price'] = str(args['price'])
+                            values = part_values(db,uid,args,time.time())
+                        except ValueError as exc:
+                            return self.respond(400,{'error':str(exc)})
+                        db.execute(PART_INSERT+PART_CONFLICT+""" do update set
+                                  price=excluded.price,created=excluded.created,description=excluded.description,
+                                  article=excluded.article,analogs=excluded.analogs,
+                                  vin_key=coalesce(nullif(excluded.vin_key,''),quote.vin_key)""",values)
                     elif self.path=='/delquote':
                         db.execute('delete from quote where rowid=? and uid=?',(number('id'),uid))
                     elif self.path=='/invite' and admin:

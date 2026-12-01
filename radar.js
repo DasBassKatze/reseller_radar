@@ -493,6 +493,10 @@ function quotes(){
  return '<section><h2>Поиск в моих запчастях</h2><form novalidate data-action="/parts-search">'+
    '<label>Описание или артикул<input name="q" maxlength="120" type="search"></label>'+vin+
    '<button class="primary">Найти</button></form></section>'+
+   '<details class="editor"><summary>Импорт каталога из CSV</summary><form novalidate data-action="/parts-import">'+
+   '<label>Файл CSV<input type="file" name="catalog" accept=".csv,text/csv" required><small>UTF-8, до 500 записей и 128 КБ.</small></label>'+
+   '<button class="primary">Импортировать</button>'+
+   '<div class="wide"><a download="parts-template.csv" href="data:text/csv;charset=utf-8,brand%3Bmodel%3Bgen%3Bpart%3Bprice%3Bsource%3Bqual%3Barticle%3Banalogs%3Bdescription%3Bvin%0AFord%3BFocus%3B3%3B%D1%84%D0%B0%D1%80%D0%B0%3B23000%3Bhttps%3A%2F%2Fexample.com%2Fpart%3B%3BXY-202%3BBB-335%2CZZ-892%3B%3B%0A">Скачать шаблон</a> · Существующие записи с той же ссылкой и деталью сохраняются.</div></form></details>'+
    '<details class="editor"><summary>Добавить цену запчасти</summary><form novalidate data-action="/quote">'+car+
    '<label>Деталь<select name="part">'+opts(data.parts)+'</select></label>'+
    '<label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+
@@ -616,6 +620,15 @@ if(f.dataset.action==='/sub'){
  payload.rules=[...f.querySelectorAll('.vehicle')].flatMap(row=>row.rules());
  if(payload.rules.length>40)throw Error('В одной подборке можно сохранить до 40 условий.');
  if(editing){for(const k of ['brand','model','gen'])payload[k]=editing[k]||''}
+}
+if(f.dataset.action==='/parts-import'){
+ const file=f.elements.catalog.files[0];
+ if(!file?.size||file.size>131072)throw Error('Выбери CSV размером до 128 КБ.');
+ const csv=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+ const result=await api('/parts-import',{csv});
+ msg.textContent='Добавлено: '+result.added+'. Дубликатов пропущено: '+result.duplicates+'.';
+ await refresh();
+ return;
 }
 if(f.dataset.action==='/parts-search'){
  const results=document.querySelector('#parts-results');
