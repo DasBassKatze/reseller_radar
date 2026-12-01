@@ -337,7 +337,7 @@ def seller_description(page):
     return page.field("description") or page.meta.get("description:full", "")
 
 
-def assess(page, subscription, db, vehicle, key, *, ranges=None):
+def assess(page, subscription, db, vehicle, key, *, ranges=None, vehicle_matched=False):
     _, mode, name, _, cap, target, costs, minimum = subscription
     if ranges is None:
         ranges = {'buy': [None, cap or None], 'sale': [target or None, target or None], 'cost': [costs, costs]}
@@ -370,7 +370,7 @@ def assess(page, subscription, db, vehicle, key, *, ranges=None):
         missing.append("нет полного описания")
     if not price:
         missing.append("не удалось прочитать цену")
-    analysis, parts_cost, uncertain = estimate(db, vehicle[0], title, desc, vehicle[1:], key)
+    analysis, parts_cost, uncertain = estimate(db, vehicle[0], vehicle_title(page), desc, vehicle[1:], key, matched=vehicle_matched)
     if uncertain:
         missing.append("неполная оценка вложений")
     note = "\n"+analysis
@@ -751,7 +751,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
                     card = f"Расстояние{basis} {km:.1f} км превышает радиус {vehicle[7]:g} км."
                 else:
                     profile = (vehicle[0], *car) if rules else vehicle[:4]
-                    state, card = assess(page,row,db,profile,key,ranges=ranges)
+                    state, card = assess(page,row,db,profile,key,ranges=ranges,vehicle_matched=bool(rules and all(car)))
                     if km is not None and card:
                         basis = "примерно, по центру города" if approximate else "по прямой"
                         card += f"\nДо точки поиска: {km:.1f} км ({basis})."
@@ -891,6 +891,35 @@ def subscription_click(db, uid, data):
     return ("Подписка включена" if active else "Подписка отключена"),page
 
 
+def deliver_reports(db, send):
+    pending=db.execute("""select item.rowid,card,item.url,sub.uid,state,vin,price,price_notice,checked
+        from item join sub on sub.id=sid join member on member.uid=sub.uid
+        where state in ('ok','review') and sent=0 and active=1 and retry<=?
+        order by case when state='ok' then 0 else 1 end, case when price>0 then price else 1e15 end, item.rowid limit 5""",(time.time(),)).fetchall()
+    for rid,card,url,uid,state,vin,price,notice,checked in pending:
+        if not db.execute("select 1 from item join sub on sid=id where item.rowid=? and checked=? and active=1 and sent=0",(rid,checked)).fetchone():
+            continue
+        delivered = db.execute("select price,state from vin_delivery where uid=? and vin=?",(uid,vin)).fetchone() if vin else None
+        if delivered and not (state == "ok" and delivered[1] == "review") and (not price or (delivered[0] and price >= delivered[0])):
+            with db:
+                db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
+            continue
+        previous_price = notice or (delivered[0] if delivered else 0)
+        prefix = f"Цена снизилась: {previous_price:,} → {price:,} ₽\n" if 0 < price < previous_price else ""
+        try:
+            send(uid,prefix+("Нужна проверка\n" if state=="review" else "Подходит\n")+card+"\n"+url)
+        except (OSError,ValueError) as exc:
+            telegram_log.warning("Доставка отложена item_id=%s %s",rid,failure_context(exc))
+            with db:
+                db.execute("update item set retry=? where rowid=?",(time.time()+300,rid))
+            continue
+        with db:
+            db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
+            if vin:
+                db.execute("insert or replace into vin_delivery values(?,?,?,?)",(uid,vin,price,state))
+        telegram_log.info("Отчёт доставлен item_id=%s status=%s",rid,state)
+
+
 def run(cfg):
     db=connect()
     initialize(db)
@@ -991,32 +1020,7 @@ def run(cfg):
                         break
                     with db:
                         db.execute("delete from alerts where id=?",(alert_id,))
-                pending=db.execute("""select item.rowid,card,item.url,sub.uid,state,vin,price,price_notice,checked
-                    from item join sub on sub.id=sid join member on member.uid=sub.uid
-                    where state in ('ok','review') and sent=0 and active=1 and retry<=?
-                    order by case when state='ok' then 0 else 1 end, case when price>0 then price else 1e15 end, item.rowid limit 5""",(time.time(),)).fetchall()
-                for rid,card,url,uid,state,vin,price,notice,checked in pending:
-                    if not db.execute("select 1 from item join sub on sid=id where item.rowid=? and checked=? and active=1 and sent=0",(rid,checked)).fetchone():
-                        continue
-                    delivered = db.execute("select price,state from vin_delivery where uid=? and vin=?",(uid,vin)).fetchone() if vin else None
-                    if delivered and not (state == "ok" and delivered[1] == "review") and (not price or (delivered[0] and price >= delivered[0])):
-                        with db:
-                            db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
-                        continue
-                    previous_price = notice or (delivered[0] if delivered else 0)
-                    prefix = f"Цена снизилась: {previous_price:,} → {price:,} ₽\n" if 0 < price < previous_price else ""
-                    try:
-                        send(uid,prefix+("Нужна проверка\n" if state=="review" else "Подходит\n")+card+"\n"+url)
-                    except (OSError,ValueError) as exc:
-                        telegram_log.warning("Доставка отложена item_id=%s %s",rid,failure_context(exc))
-                        with db:
-                            db.execute("update item set retry=? where rowid=?",(time.time()+300,rid))
-                        continue
-                    with db:
-                        db.execute("update item set sent=1,price_notice=0 where rowid=? and checked=?", (rid,checked))
-                        if vin:
-                            db.execute("insert or replace into vin_delivery values(?,?,?,?)",(uid,vin,price,state))
-                    telegram_log.info("Отчёт доставлен item_id=%s status=%s",rid,state)
+                deliver_reports(db, send)
         except Exception as exc:
             telegram_log.warning("Опрос Telegram прерван %s",failure_context(exc))
             time.sleep(15)

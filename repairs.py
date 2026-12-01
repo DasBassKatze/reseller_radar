@@ -113,7 +113,7 @@ def web_quotes(car,part,key):
                 rows[url]=val
     return [(v,u) for u,v in rows.items()]
 
-def estimate(db, uid, title, desc, car, key):
+def estimate(db, uid, title, desc, car, key, *, matched=False):
     needs,unknown=extract(desc)
     if not needs and not unknown:
         return 'Явных требований ремонта в доступном тексте не распознано.',0,False
@@ -124,7 +124,8 @@ def estimate(db, uid, title, desc, car, key):
         matches=[c for c in cars if compatible(title+' '+desc,c)]
         if len(matches)==1:
             car=matches[0]
-    verified=compatible(title+' '+desc,car)
+    car = tuple(map(cartext, car))
+    verified = matched or compatible(title+' '+desc,car)
     identity=' '.join(x for x in car if x) or 'не определён'
     lines=['Автомобиль: '+identity+(' · совпадение в тексте' if verified else ' · поколение или модель требуют подтверждения')]
     total=0

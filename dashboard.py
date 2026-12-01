@@ -18,6 +18,13 @@ from repairs import PARTS, QUAL, cartext
 import parts_catalog
 
 web_log = logging.getLogger("radar.web")
+PHOTO_DIR = Path(__file__).with_name("generation_photos")
+GENERATION_PHOTOS = json.loads((PHOTO_DIR / "manifest.json").read_text(encoding="utf-8"))
+GENERATION_ASSETS = {
+    "/generation-photos/" + image + ".webp": PHOTO_DIR / (image + ".webp")
+    for models in GENERATION_PHOTOS.values() for photos in models.values() for image in photos.values()
+}
+
 
 def listing_page(db, uid, query, site):
     def value(key):
@@ -32,7 +39,7 @@ def listing_page(db, uid, query, site):
     db.row_factory = sqlite3.Row
     db.create_function('listing_source', 1, source, deterministic=True)
     db.create_function('fold_text', 1, str.casefold, deterministic=True)
-    conditions = ["sub.uid=?", "item.state in ('ok','review','risk','incomplete')"]
+    conditions = ["sub.uid=?", "item.state='ok'"]
     params = [uid]
     for key, column in (('platform','listing_source(item.url)'), ('status','item.state'), ('sub','sub.id')):
         selected = value(key)
@@ -237,9 +244,12 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                 return self.respond(403,{'error':'Недопустимый адрес кабинета'})
             if self.path=='/' and not post:
                 return self.respond(200,Path(__file__).with_name('dashboard.html').read_bytes())
-            assets={'/garage.webp':'image/webp','/radar.js':'application/javascript','/radar.css':'text/css'}
+            assets={'/generation-photo-credits':'text/plain','/garage.webp':'image/webp','/radar.js':'application/javascript','/radar.css':'text/css'}
             if not post and self.path in assets:
-                return self.respond(200,Path(__file__).with_name(self.path[1:]).read_bytes(),mime=assets[self.path])
+                asset = PHOTO_DIR / 'ATTRIBUTION.md' if self.path=='/generation-photo-credits' else Path(__file__).with_name(self.path[1:])
+                return self.respond(200,asset.read_bytes(),mime=assets[self.path])
+            if not post and self.path in GENERATION_ASSETS:
+                return self.respond(200, GENERATION_ASSETS[self.path].read_bytes(), mime='image/webp')
             try:
                 args={}
                 if post:
@@ -289,7 +299,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         def rows(sql):
                             return [dict(r) for r in db.execute(sql,(uid,))]
                         reports=rows("""select item.rowid as item_id,item.url,card,state,sub.name,sub.mode,price,vin
-                            from item join sub on sid=id where uid=? and state in ('ok','review','risk')
+                            from item join sub on sid=id where uid=? and state='ok'
                             order by checked desc,item.rowid desc limit 100""")
                         for report in reports:
                             report['history']=[list(row) for row in db.execute(
@@ -297,7 +307,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                                 (report.pop('item_id'),))]
                             vin=report.pop('vin')
                             report['vehicle']=digest(uid+':'+vin) if vin else ''
-                        return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,generations=GENERATIONS,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
+                        return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,generations=GENERATIONS,generation_photos=GENERATION_PHOTOS,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
                             laximo=all(parts_catalog.saved_credentials(db)),
                             subs=rows('select * from sub where uid=? order by id desc'),
                             items=reports,

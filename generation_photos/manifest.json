@@ -1,0 +1,33 @@
+{
+  "Ford": {
+    "Explorer": {
+      "@2024-0": "explorer-vi-refresh",
+      "@2022-0": "explorer-vi-china",
+      "@2019-0": "explorer-vi",
+      "@2010-2015": "explorer-v"
+    },
+    "Focus": {
+      "@2014-2019": "focus-iii-refresh"
+    }
+  },
+  "Haval": {
+    "Jolion": {
+      "@2023-0": "jolion-refresh"
+    }
+  },
+  "LADA": {
+    "Granta": {
+      "@2018-0": "granta-refresh"
+    },
+    "Vesta": {
+      "@2022-0": "vesta-ng",
+      "@2015-2022": "vesta-i"
+    }
+  },
+  "Toyota": {
+    "Camry": {
+      "@2021-2023": "camry-xv70-refresh",
+      "@2017-2020": "camry-xv70"
+    }
+  }
+}

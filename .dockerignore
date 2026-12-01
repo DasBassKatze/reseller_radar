@@ -11,3 +11,10 @@
 !city_catalog.json.gz
 !vehicle_generations.json.gz
 !maintenance.py
+!rest_app.py
+!parts_catalog.py
+!vehicle_generations_extra.json
+!generation_photos/
+!generation_photos/*.webp
+!generation_photos/manifest.json
+!generation_photos/ATTRIBUTION.md
