@@ -24,6 +24,21 @@ def phrase(text, term):
     return bool(term and (' '+norm(term)+' ') in (' '+norm(text)+' '))
 
 ALIASES={'ford':('форд',),'focus':('фокус',),'mercedes benz':('мерседес бенц','мерседес','mercedes'),'toyota':('тойота',),'camry':('камри',),'volkswagen':('фольксваген',),'polo':('поло',),'kia':('киа',),'rio':('рио',),'hyundai':('хендай','хендэ'),'solaris':('солярис',),'renault':('рено',),'logan':('логан',),'lada':('лада',),'granta':('гранта',),'vesta':('веста',),'skoda':('шкода',),'octavia':('октавия',),'bmw':('бмв',),'opel':('опель',),'astra':('астра',),'nissan':('ниссан',),'qashqai':('кашкай',)}
+ALIASES.update({
+    'haval': ('хавал', 'хавейл', 'хавэйл'),
+    'jolion': ('джолион', 'джулион'),
+    'geely': ('джили',),
+    'monjaro': ('монжаро', 'монджаро'),
+    'coolray': ('кулрей', 'кулрэй'),
+    'chery': ('чери',),
+    'tiggo': ('тигго',),
+    'omoda': ('омода',),
+    'rapid': ('рапид',),
+    'creta': ('крета',),
+    'duster': ('дастер',),
+    'tucson': ('туссан', 'тусон'),
+})
+
 def cartext(text):
     text=norm(text)
     for base,aliases in ALIASES.items():

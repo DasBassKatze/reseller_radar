@@ -487,12 +487,33 @@ function partCards(quotes){
      '<div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noopener noreferrer">Источник цены ↗</a><button type="button" data-del="'+q.id+'">Удалить цену</button></div></article>';
  }).join('')||'<p class="muted">Детали не найдены.</p>';
 }
+function catalogSearch(){
+ const links='<p><a href="https://www.elcats.ru/" target="_blank" rel="noopener noreferrer">Elcats ↗</a> · '+
+   '<a href="https://www.japancats.ru/" target="_blank" rel="noopener noreferrer">JapanCats ↗</a></p>';
+ const search=data.laximo?'<form novalidate data-action="/catalog-search">'+
+   '<label>Название детали или артикул<input name="q" minlength="2" maxlength="120" type="search" required></label>'+
+   '<label>VIN автомобиля<input name="vin" maxlength="17" autocomplete="off" spellcheck="false"><small>Для поиска по применимости к автомобилю.</small></label>'+
+   '<label class="wide catalog-consent"><input name="consent" type="checkbox"> Разрешаю отправить введённый VIN в Laximo</label>'+
+   '<button class="primary">Искать в Laximo</button></form><div id="catalog-results" aria-live="polite"></div>'+
+   '<p class="muted">Laximo принимает VIN, уже проиндексированные в каталоге. В Elcats и JapanCats VIN можно ввести на сайте каталога.</p>':
+   '<p class="muted">Поиск из радара доступен после настройки Laximo.Search.</p>';
+ return '<details class="editor"><summary>Внешние каталоги запчастей</summary>'+links+search+'</details>';
+}
+function catalogCards(result){
+ const vehicle=result.vin_matched
+   ? '<p>Поиск с учётом VIN'+(result.vehicle?' · '+escape(result.vehicle):'')+'</p>'
+   : '<p class="muted">Поиск по каталогу без привязки к автомобилю.</p>';
+ const cards=result.parts.map(part=>'<article><h3>'+escape(part.name||part.article)+'</h3><p>'+
+   escape([part.brand,part.article,part.original?'Оригинал':''].filter(Boolean).join(' · '))+'</p>'+
+   (part.crosses.length?'<p>Связанные артикулы и замены · '+escape(part.crosses.join(', '))+'</p>':'')+'</article>').join('');
+ return vehicle+(cards||'<p class="muted">Детали не найдены.</p>');
+}
 function quotes(){
  const car=[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([key,label])=>field(key,label,'','text',true)).join('');
  const vin='<label>VIN автомобиля<input name="vin" maxlength="17" autocomplete="off" spellcheck="false"></label>';
  return '<section><h2>Поиск в моих запчастях</h2><form novalidate data-action="/parts-search">'+
    '<label>Описание или артикул<input name="q" maxlength="120" type="search"></label>'+vin+
-   '<button class="primary">Найти</button></form></section>'+
+   '<button class="primary">Найти</button></form></section>'+catalogSearch()+
    '<details class="editor"><summary>Импорт каталога из CSV</summary><form novalidate data-action="/parts-import">'+
    '<label>Файл CSV<input type="file" name="catalog" accept=".csv,text/csv" required><small>UTF-8, до 500 записей и 128 КБ.</small></label>'+
    '<button class="primary">Импортировать</button>'+
@@ -628,6 +649,19 @@ if(f.dataset.action==='/parts-import'){
  const result=await api('/parts-import',{csv});
  msg.textContent='Добавлено: '+result.added+'. Дубликатов пропущено: '+result.duplicates+'.';
  await refresh();
+ return;
+}
+if(f.dataset.action==='/catalog-search'){
+ const results=f.parentElement.querySelector('#catalog-results');
+ const button=f.querySelector('button');
+ results.textContent='Ищем в каталоге…';
+ button.disabled=true;
+ try{
+   const result=await api(f.dataset.action,payload);
+   if(results.isConnected)results.innerHTML=catalogCards(result);
+ }catch(e){
+   if(results.isConnected)results.textContent=e.message;
+ }finally{button.disabled=false}
  return;
 }
 if(f.dataset.action==='/parts-search'){

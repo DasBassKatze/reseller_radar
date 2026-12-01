@@ -63,6 +63,9 @@ legend{font-size:17px;font-weight:650;padding:0 8px;letter-spacing:-.02em}
 label{display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:620}
 input,select{width:100%;min-width:0;border:1px solid #bdccc6;border-radius:7px;background:#fff;color:var(--ink);padding:10px 12px}
 input:disabled{background:#edf0ec}
+.catalog-consent{flex-direction:row;align-items:center;font-weight:400}
+.catalog-consent input{width:auto;margin:0;accent-color:var(--accent)}
+#catalog-results:not(:empty){margin-top:16px}
 label small,fieldset>small{font-size:12px;line-height:1.45;font-weight:400}
 fieldset>small{display:block;margin-top:10px}
 .vehicle{padding:12px 0 16px}.vehicle+.vehicle{border-top:1px solid var(--line)}

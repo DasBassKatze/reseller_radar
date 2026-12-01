@@ -98,6 +98,15 @@ def load_catalog(name):
 
 CITIES = load_catalog('city_catalog.json.gz')
 GENERATIONS = load_catalog('vehicle_generations.json.gz')
+with Path(__file__).with_name('vehicle_generations_extra.json').open(encoding='utf-8') as source:
+    supplemental_generations = json.load(source)
+for brand, models in supplemental_generations.items():
+    for model, extra in models.items():
+        catalogue_rows = GENERATIONS.setdefault(brand, {}).setdefault(model, [])
+        existing_ids = {row[0] for row in catalogue_rows}
+        catalogue_rows.extend(row for row in extra if row[0] not in existing_ids)
+        catalogue_rows.sort(key=lambda row: row[2], reverse=True)
+
 
 
 def criteria(value):
@@ -146,6 +155,10 @@ def select_car(title, rules):
             if model and not phrase(text,cartext(model)):
                 continue
             if gen.startswith('@'):
+                model_name = cartext(model)
+                if any(name.startswith(model_name + ' ') and phrase(text, name)
+                       for name in map(cartext, GENERATIONS.get(make, {}))):
+                    continue
                 entry = catalogue_generation(text, make, model)
                 if entry and gen == entry[0]:
                     return make, model, entry[4]

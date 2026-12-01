@@ -7,6 +7,7 @@ import socket
 from urllib.parse import quote
 from repairs import estimate
 import rest_app
+import parts_catalog
 from maintenance import HEARTBEAT_MAX_AGE, backup_worker
 from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
 import json
@@ -1115,7 +1116,23 @@ def rest_app_command(action):
     return int(failed)
 
 
+def setup_laximo():
+    login = input("Логин Laximo.Search: ").strip()
+    password = getpass("Пароль Laximo.Search (ввод скрыт): ")
+    if not login or ":" in login or not password or max(len(login), len(password)) > 512:
+        raise SystemExit("Проверьте логин и пароль Laximo.Search.")
+    with closing(connect()) as db:
+        initialize(db)
+        with db:
+            db.executemany("insert or replace into config values(?,?)",
+                           zip(parts_catalog.SETTINGS, (login, password)))
+    print("Доступ Laximo.Search сохранён в базе.")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--setup-laximo"]:
+        setup_laximo()
+        raise SystemExit(0)
     if len(sys.argv) == 2 and sys.argv[1] in ("--setup-rest-app", "--test-rest-app", "--disable-rest-app"):
         raise SystemExit(rest_app_command(sys.argv[1]))
     setup = "--setup" in sys.argv

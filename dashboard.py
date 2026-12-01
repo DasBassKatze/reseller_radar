@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from filters import CATALOG, CITIES, GENERATIONS, PHOTO_CSP, PLATFORMS, POPULAR, criteria, parse_ranges, point
 from repairs import PARTS, QUAL, cartext
+import parts_catalog
 
 web_log = logging.getLogger("radar.web")
 
@@ -171,6 +172,8 @@ def start_web(cfg,connect,site,issue,redeem,digest):
     allowed={origin.netloc.lower()}
     attempts={}
     guard=threading.Lock()
+    catalog_slots = threading.BoundedSemaphore(2)
+    catalog_requests = []
     class Server(ThreadingHTTPServer):
         slots=threading.BoundedSemaphore(24)
         def process_request(self,request,address):
@@ -197,7 +200,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
         def log_request(self,code='-',size='-'):
             route = getattr(self,'path','').partition('?')[0]
             supported = {'/','/data','/listings','/radar.js','/radar.css','/garage.webp','/login','/logout',
-                         '/sub','/recheck','/toggle','/parts-search','/parts-import','/quote','/delquote','/invite','/revoke'}
+                         '/sub','/recheck','/toggle','/parts-search','/catalog-search','/parts-import','/quote','/delquote','/invite','/revoke'}
             method = self.command if self.command in ('GET','POST') else 'other'
             level = logging.WARNING if isinstance(code,int) and code >= 500 else logging.DEBUG
             web_log.log(level,"HTTP method=%s route=%s status=%s elapsed_ms=%d",
@@ -295,6 +298,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                             vin=report.pop('vin')
                             report['vehicle']=digest(uid+':'+vin) if vin else ''
                         return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,generations=GENERATIONS,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
+                            laximo=all(parts_catalog.saved_credentials(db)),
                             subs=rows('select * from sub where uid=? order by id desc'),
                             items=reports,
                             quotes=part_rows(db,uid),
@@ -386,6 +390,28 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         except ValueError as exc:
                             return self.respond(400,{'error':str(exc)})
                         return self.respond(200,{'quotes':result})
+                    elif self.path=='/catalog-search':
+                        try:
+                            query, vin = parts_catalog.fields(args)
+                        except ValueError as exc:
+                            return self.respond(400, {'error': str(exc)})
+                        credentials = parts_catalog.saved_credentials(db)
+                        if not all(credentials):
+                            return self.respond(503, {'error': 'Доступ к Laximo ещё не настроен.'})
+                        with guard:
+                            now = time.monotonic()
+                            catalog_requests[:] = [(ts, owner) for ts, owner in catalog_requests if ts > now - 60]
+                            if (len(catalog_requests) >= 12 or sum(owner == uid for _, owner in catalog_requests) >= 6
+                                    or not catalog_slots.acquire(blocking=False)):
+                                return self.respond(429, {'error': 'Повторите поиск в каталоге чуть позже.'})
+                            catalog_requests.append((now, uid))
+                        try:
+                            result = parts_catalog.search(credentials, query, vin)
+                        except parts_catalog.CatalogError as exc:
+                            return self.respond(502, {'error': str(exc)})
+                        finally:
+                            catalog_slots.release()
+                        return self.respond(200, result)
                     elif self.path=='/parts-import':
                         try:
                             result = import_parts(db,uid,args.get('csv'))
