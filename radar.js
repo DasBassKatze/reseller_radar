@@ -477,7 +477,30 @@ function initVehicles(){
    },{timeout:10000});
  };
 }
-function quotes(){return '<section><h2>Добавить цену запчасти</h2><form novalidate data-action="/quote">'+[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([k,n])=>field(k,n,'','text',true)).join('')+'<label>Деталь<select name="part">'+opts(data.parts)+'</select></label><label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+field('price','Цена за штуку, ₽','','currency',true)+field('source','Ссылка на предложение','','url',true)+'<button class="primary">Добавить цену</button></form></section>'+data.quotes.map(q=>'<article><div class="row"><strong>'+escape([q.brand,q.model,q.gen,q.part].join(' · '))+'</strong><b>'+money(q.price)+'</b></div><div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noreferrer">Источник цены ↗</a><button data-del="'+q.id+'">Удалить цену</button></div></article>').join('')}
+function partCards(quotes){
+ return quotes.map(q=>{
+   const analogs=q.analogs?JSON.parse(q.analogs):[];
+   return '<article><div class="row"><strong>'+escape([q.brand,q.model,q.gen,q.part].join(' · '))+'</strong><b>'+money(q.price)+'</b></div>'+
+     (q.article?'<p>Артикул '+escape(q.article)+'</p>':'')+
+     (analogs.length?'<p>Аналоги: '+analogs.map(escape).join(', ')+'</p>':'')+
+     (q.description?'<p>'+escape(q.description)+'</p>':'')+
+     '<div class="row"><a href="'+escape(q.source)+'" target="_blank" rel="noopener noreferrer">Источник цены ↗</a><button type="button" data-del="'+q.id+'">Удалить цену</button></div></article>';
+ }).join('')||'<p class="muted">Детали не найдены.</p>';
+}
+function quotes(){
+ const car=[['brand','Марка'],['model','Модель'],['gen','Поколение']].map(([key,label])=>field(key,label,'','text',true)).join('');
+ const vin='<label>VIN автомобиля<input name="vin" maxlength="17" autocomplete="off" spellcheck="false"></label>';
+ return '<section><h2>Поиск в моих запчастях</h2><form novalidate data-action="/parts-search">'+
+   '<label>Описание или артикул<input name="q" maxlength="120" type="search"></label>'+vin+
+   '<button class="primary">Найти</button></form></section>'+
+   '<details class="editor"><summary>Добавить цену запчасти</summary><form novalidate data-action="/quote">'+car+
+   '<label>Деталь<select name="part">'+opts(data.parts)+'</select></label>'+
+   '<label>Расположение<select name="qual"><option value="">Без уточнения</option>'+opts(['передний','задний','левый','правый','передний левый','передний правый','задний левый','задний правый'])+'</select></label>'+
+   field('price','Цена за штуку, ₽','','currency',true)+field('source','Ссылка на предложение','','url',true)+
+   field('article','Артикул')+field('analogs','Артикулы аналогов через запятую')+vin+
+   '<label class="wide">Описание<textarea name="description" rows="3" maxlength="1000"></textarea></label>'+
+   '<button class="primary">Сохранить</button></form></details><div id="parts-results">'+partCards(data.quotes)+'</div>';
+}
 function access(){return '<section><h2>Пользователи Telegram</h2><button class="primary" data-click="invite">Создать приглашение</button><p id="invite"></p>'+data.members.map(u=>'<p class="row"><span>'+escape(u)+(u===data.uid?' · владелец':'')+'</span>'+(u===data.uid?'':'<button data-revoke="'+escape(u)+'">Отозвать доступ</button>')+'</p>').join('')+'</section>'}
 function selectTab(next){
  tab=next;editing=null;msg.textContent='';draw();
@@ -593,6 +616,12 @@ if(f.dataset.action==='/sub'){
  payload.rules=[...f.querySelectorAll('.vehicle')].flatMap(row=>row.rules());
  if(payload.rules.length>40)throw Error('В одной подборке можно сохранить до 40 условий.');
  if(editing){for(const k of ['brand','model','gen'])payload[k]=editing[k]||''}
+}
+if(f.dataset.action==='/parts-search'){
+ const results=document.querySelector('#parts-results');
+ const result=await api(f.dataset.action,payload);
+ if(results?.isConnected)results.innerHTML=partCards(result.quotes);
+ return;
 }
 await api(f.dataset.action,payload);editing=null;msg.textContent=f.dataset.action==='/login'?'':'Сохранено';await refresh()}catch(e){fail(e)}};
 app.onchange=e=>{if(e.target.id==='filter'){filter=e.target.value;draw()}if(e.target.id==='mode'){mode=e.target.value;draw()}};

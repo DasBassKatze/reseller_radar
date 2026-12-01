@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import json
+import re
 import logging
 import sqlite3
 import threading
@@ -54,6 +57,38 @@ def listing_page(db, uid, query, site):
     return {'listings':listings, 'total':count, 'page':page, 'pages':pages}
 
 
+PART_COLUMNS = "rowid as id,brand,model,gen,part,price,source,created,description,article,analogs"
+
+
+def part_vin_key(db, uid, value):
+    vin = value.upper()
+    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
+        raise ValueError("VIN должен содержать 17 латинских букв и цифр без I, O и Q.")
+    secret = bytes.fromhex(db.execute("select value from config where key='parts_vin_secret'").fetchone()[0])
+    return hmac.new(secret, f"{uid}:{vin}".encode(), hashlib.sha256).hexdigest()
+
+
+def part_rows(db, uid, term='', vin=''):
+    def code(value):
+        return re.sub(r"[^a-z0-9а-яё]", "", value.casefold())
+    db.row_factory = sqlite3.Row
+    db.create_function("fold_part", 1, str.casefold, deterministic=True)
+    db.create_function("part_code", 1, code, deterministic=True)
+    sql = f"select {PART_COLUMNS} from quote where uid=?"
+    params = [uid]
+    if vin:
+        sql += " and vin_key=?"
+        params.append(part_vin_key(db,uid,vin))
+    if term:
+        sql += """ and (instr(fold_part(brand||' '||model||' '||gen||' '||part||' '||description),?)>0
+                    or (?<>'' and (instr(part_code(article),?)>0
+                    or exists(select 1 from json_each(case when json_valid(analogs) then analogs else '[]' end)
+                              where instr(part_code(value),?)>0))))"""
+        normalized = code(term)
+        params.extend([term.casefold(),normalized,normalized,normalized])
+    return [dict(row) for row in db.execute(sql+" order by created desc,rowid desc limit 100",params)]
+
+
 def start_web(cfg,connect,site,issue,redeem,digest):
     public=cfg.get('web_url','http://127.0.0.1:8787').rstrip('/')
     origin=urlsplit(public)
@@ -90,7 +125,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
         def log_request(self,code='-',size='-'):
             route = getattr(self,'path','').partition('?')[0]
             supported = {'/','/data','/listings','/radar.js','/radar.css','/garage.webp','/login','/logout',
-                         '/sub','/recheck','/toggle','/quote','/delquote','/invite','/revoke'}
+                         '/sub','/recheck','/toggle','/parts-search','/quote','/delquote','/invite','/revoke'}
             method = self.command if self.command in ('GET','POST') else 'other'
             level = logging.WARNING if isinstance(code,int) and code >= 500 else logging.DEBUG
             web_log.log(level,"HTTP method=%s route=%s status=%s elapsed_ms=%d",
@@ -189,7 +224,7 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         return self.respond(200,dict(uid=uid,admin=admin,catalog=CATALOG,popular=POPULAR,cities=CITIES,generations=GENERATIONS,platforms=PLATFORMS,parts=list(PARTS),qual=list(QUAL),
                             subs=rows('select * from sub where uid=? order by id desc'),
                             items=reports,
-                            quotes=rows('select rowid as id,* from quote where uid=? order by created desc'),
+                            quotes=part_rows(db,uid),
                             members=[r[0] for r in db.execute('select uid from member')] if admin else []))
                     if not post:
                         return self.respond(404,{})
@@ -272,16 +307,37 @@ def start_web(cfg,connect,site,issue,redeem,digest):
                         db.execute('update sub set due=0,revision=revision+1 where id=?',(sid,))
                     elif self.path=='/toggle':
                         db.execute('update sub set active=1-active,due=0,revision=revision+1 where uid=? and id=?',(uid,number('id')))
+                    elif self.path=='/parts-search':
+                        try:
+                            result = part_rows(db,uid,val('q'),val('vin',17))
+                        except ValueError as exc:
+                            return self.respond(400,{'error':str(exc)})
+                        return self.respond(200,{'quotes':result})
                     elif self.path=='/quote':
                         car=[cartext(val(k)) for k in ('brand','model','gen')]
                         part=val('part')
                         extra=val('qual').split()
                         source=val('source',1500)
                         u=urlsplit(source)
-                        if not all(car) or part not in PARTS or any(x not in QUAL for x in extra) or not number('price') or u.scheme!='https' or not u.hostname:
+                        if not all(car) or part not in PARTS or any(x not in QUAL for x in extra) or not number('price') or u.scheme!='https' or not u.hostname or u.username is not None or any(c.isspace() or c=='\\' for c in source):
                             raise ValueError('Проверьте автомобиль, деталь, цену и HTTPS-ссылку')
                         part=' '.join([part]+[q for q in QUAL if q in extra])
-                        db.execute('insert or replace into quote values(?,?,?,?,?,?,?,?)',(uid,*car,part,number('price'),source,time.time()))
+                        article = val('article',80)
+                        analogs = list(dict.fromkeys(code.strip() for code in re.split(r'[,\n;]+',val('analogs',800)) if code.strip()))
+                        if len(analogs)>15 or any(len(code)>80 for code in analogs):
+                            return self.respond(400,{'error':'Укажи до 15 аналогов, по 80 символов каждый.'})
+                        try:
+                            vin = val('vin',17)
+                            vin_key = part_vin_key(db,uid,vin) if vin else ''
+                        except ValueError as exc:
+                            return self.respond(400,{'error':str(exc)})
+                        db.execute("""insert into quote(uid,brand,model,gen,part,price,source,created,description,article,analogs,vin_key)
+                                      values(?,?,?,?,?,?,?,?,?,?,?,?)
+                                      on conflict(uid,brand,model,gen,part,source) do update set
+                                      price=excluded.price,created=excluded.created,description=excluded.description,
+                                      article=excluded.article,analogs=excluded.analogs,
+                                      vin_key=coalesce(nullif(excluded.vin_key,''),quote.vin_key)""",
+                                   (uid,*car,part,number('price'),source,time.time(),val('description',1000),article,json.dumps(analogs,ensure_ascii=False),vin_key))
                     elif self.path=='/delquote':
                         db.execute('delete from quote where rowid=? and uid=?',(number('id'),uid))
                     elif self.path=='/invite' and admin:

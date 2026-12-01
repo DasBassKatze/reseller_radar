@@ -139,3 +139,5 @@ fieldset>.field-error{margin-top:8px}
 .listing-gallery>a{display:block;width:min(100%,520px)}
 .listing-gallery img{display:block;width:100%;aspect-ratio:16/10;object-fit:contain;background:#eef2ef;border-radius:8px}
 .gallery-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
+
+textarea{width:100%;font:inherit;border:1px solid #bdccc6;border-radius:7px;padding:10px 12px;color:var(--ink);resize:vertical}

@@ -470,6 +470,11 @@ def initialize(db):
         create table if not exists prices(key primary key,ts,payload);
         create table if not exists alerts(id integer primary key,message text not null);
         """)
+        quote_columns = {row[1] for row in db.execute("pragma table_info(quote)")}
+        for column in ("description", "article", "analogs", "vin_key"):
+            if column not in quote_columns:
+                db.execute(f"alter table quote add column {column} text not null default ''")
+        db.execute("insert or ignore into config values('parts_vin_secret',?)",(secrets.token_hex(32),))
         db.execute("insert or ignore into member select value from config where key='owner'")
         db.execute("update sub set uid=(select value from config where key='owner') where uid='' and exists(select 1 from config where key='owner')")
 
