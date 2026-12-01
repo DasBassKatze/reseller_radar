@@ -6,7 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
-from maintenance import HEARTBEAT_MAX_AGE
+from maintenance import HEARTBEAT_MAX_AGE, backup_worker
 from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
 import json
 import logging
@@ -802,6 +802,9 @@ def run(cfg):
     progress = [time.monotonic()]
     scan_thread = threading.Thread(target=worker,args=(cfg.get("brave_key",""),progress),daemon=True)
     scan_thread.start()
+    if os.getenv("RADAR_AUTO_BACKUP", "1") != "0":
+        threading.Thread(target=backup_worker, args=(Path("radar.sqlite"), Path("backup.sqlite")),
+                         name="radar-backup", daemon=True).start()
     if os.getenv("RADAR_WATCHDOG") == "1":
         threading.Thread(target=watchdog,args=(scan_thread,progress),daemon=True).start()
     def api(method, **params):

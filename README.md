@@ -95,10 +95,6 @@ docker compose logs -f --tail=100 radar
 docker compose exec -T radar python maintenance.py backup
 ```
 
-Команда создаёт или обновляет `backup.sqlite` в томе данных. Для ежедневного запуска на Linux укажите свой абсолютный путь и имя проекта в crontab пользователя с доступом к Docker:
-
-```cron
-0 3 * * * cd /srv/reseller_radar && docker compose exec -T radar python maintenance.py backup
-```
+Сервис автоматически обновляет `backup.sqlite` в томе данных примерно раз в сутки. Если файла ещё нет, он создаётся при запуске. Ошибки видны в журнале, повтор происходит через пять минут. Команда выше позволяет сделать копию вручную. Для внешнего расписания отключите встроенное через `RADAR_AUTO_BACKUP=0` в окружении процесса (для Docker Compose добавьте переменную в `environment` сервиса).
 
 Для установки через systemd задайте рабочую папку проекта, `ExecStart=/usr/bin/python3 /srv/reseller_radar/radar.py`, `Restart=always` и `Environment=RADAR_WATCHDOG=1`. Копия создаётся командой `python3 maintenance.py backup` из той же установки. Определите доступ к тому и копии с учётом того, что они содержат токен Telegram.

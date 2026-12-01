@@ -1,6 +1,7 @@
 """Read-only health probe and consistent SQLite backup."""
 import argparse
 from contextlib import closing
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -42,6 +43,31 @@ def backup(source, destination):
         os.replace(temporary,destination)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def backup_if_due(source, destination, *, now=None):
+    if now is None:
+        now = time.time()
+    try:
+        age = now - destination.stat().st_mtime
+    except FileNotFoundError:
+        pass
+    else:
+        if 0 <= age < 86400:
+            return False
+    backup(source, destination)
+    return True
+
+
+def backup_worker(source, destination):
+    logger = logging.getLogger("radar.backup")
+    while True:
+        try:
+            if backup_if_due(source, destination):
+                logger.info("Ежедневная копия SQLite обновлена: %s", destination.name)
+        except (OSError, sqlite3.Error, ValueError):
+            logger.exception("Не удалось обновить копию SQLite. Повтор через 5 минут.")
+        time.sleep(300)
 
 
 if __name__ == '__main__':
