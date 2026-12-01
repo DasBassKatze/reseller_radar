@@ -18,3 +18,5 @@
 !generation_photos/*.webp
 !generation_photos/manifest.json
 !generation_photos/ATTRIBUTION.md
+!browser_reader.py
+!Dockerfile.browser

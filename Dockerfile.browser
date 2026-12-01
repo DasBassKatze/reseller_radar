@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browser PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir playwright==1.62.0 \
+    && python -m playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10002 --no-create-home browser
+COPY browser_reader.py ./
+USER browser
+CMD ["python", "/app/browser_reader.py"]

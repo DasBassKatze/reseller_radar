@@ -1,0 +1,35 @@
+services:
+  radar:
+    environment:
+      RADAR_BROWSER: "1"
+    depends_on:
+      - browser
+    networks:
+      - default
+      - browser_link
+  browser:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 120
+    mem_limit: 1g
+    cpus: 2
+    shm_size: 128m
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777"
+    environment:
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
+    networks:
+      - browser_link
+      - browser_egress
+networks:
+  browser_link:
+    internal: true
+  browser_egress: {}

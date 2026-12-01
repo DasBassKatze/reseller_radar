@@ -7,6 +7,7 @@ import socket
 from urllib.parse import quote
 from repairs import estimate
 import rest_app
+import browser_reader
 import parts_catalog
 from maintenance import HEARTBEAT_MAX_AGE, backup_worker
 from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
@@ -226,7 +227,7 @@ class MarketplaceChallenge(ValueError):
 
 def check_marketplace_page(page):
     title = page.field("page_title") + " " + page.field("title")
-    if re.search(r"вы не робот|captcha|капча|проверка браузера|access denied|доступ ограничен|site unavailable", title, re.I):
+    if re.search(r"вы не робот|captcha|капча|проверка браузера|проверка доступа|подтвердите,? что вы человек|access denied|доступ ограничен|site unavailable", title, re.I):
         raise MarketplaceChallenge("Площадка показала страницу проверки доступа")
 
 
@@ -263,6 +264,10 @@ def fetch(url):
         finally:
             conn.close()
     raise ValueError("Слишком много перенаправлений")
+
+
+def fetch_browser(url):
+    return browser_reader.fetch(url, Page, check_marketplace_page, MarketplaceChallenge)
 
 
 def links(page, url):
@@ -601,15 +606,22 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoin
     provider = rest_app_client(db)
     for platform, url in sources.items():
         name = PLATFORMS[platform][0]
-        provider_scope = rest_app.scope(platform, url) if provider else None
-        cooldown_key = platform if provider_scope is None else "rest-app:" + platform
-        if provider_scope is not None:
+        use_browser = os.getenv("RADAR_BROWSER") == "1" and platform in browser_reader.ORIGINS
+        provider_scope = rest_app.scope(platform, url) if provider and not use_browser else None
+        if use_browser:
+            cooldown_key = "browser:" + platform
+            name += " (браузер)"
+        elif provider_scope is not None:
+            cooldown_key = "rest-app:" + platform
             name += " (Rest-App)"
+        else:
+            cooldown_key = platform
         retry_at, code = cooldowns.get(cooldown_key, (0, None))
         if retry_at <= time.time():
             previously_blocked = cooldown_key in cooldowns
             try:
-                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, checkpoint=checkpoint, provider=provider, provider_scope=provider_scope)
+                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, checkpoint=checkpoint, provider=provider, provider_scope=provider_scope,
+                                       use_browser=use_browser)
                 statuses.append(status if len(sources) == 1 else f"{name} — {status}")
                 successful = True
                 if previously_blocked:
@@ -641,7 +653,8 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoin
     return summary
 
 
-def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, checkpoint=None, provider=None, provider_scope=None):
+def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, checkpoint=None, provider=None, provider_scope=None, use_browser=False):
+    get_page = fetch_browser if use_browser else fetch
     sid = row[0]
     ranges = json.loads(vehicle[10]) if vehicle[10] is not None else None
     started=time.monotonic()
@@ -684,10 +697,12 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
                 if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
                     pages.append([feed])
                     continue
-                if feed not in search_pages:
-                    search_pages[feed]=links(fetch(feed),feed)
-                if search_pages[feed]:
-                    pages.append(search_pages[feed])
+                page_key = ("browser", feed) if use_browser else feed
+                if page_key not in search_pages:
+                    page = get_page(feed)
+                    search_pages[page_key] = links(page, page.url or feed)
+                if search_pages[page_key]:
+                    pages.append(search_pages[page_key])
                 else:
                     feed_errors.append("объявления отсутствуют в полученном HTML или выдача пуста")
             except (OSError,ValueError,http.client.HTTPException) as exc:
@@ -701,7 +716,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
         checked = {link: seen for link, seen in db.execute("select url,checked from item where sid=?", (sid,))}
         new_links = [link for link in urls if link not in checked][:15]
         old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
-        candidates = list(dict.fromkeys(queued + new_links + old_links))[:30]
+        candidates = list(dict.fromkeys(queued + new_links + old_links))[:10 if use_browser else 30]
     known_links = {link for (link,) in db.execute("select url from item where sid=?", (sid,))} if provider_scope is not None else set()
     count = errors = missing_geo = 0
     unavailable_rechecks = 0
@@ -711,7 +726,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
         try:
             if provider_scope is None:
                 time.sleep(3)
-                page = fetch(link)
+                page = get_page(link)
             elif link in api_pages:
                 page = api_pages[link]
             elif platform == "avito.ru":
@@ -775,7 +790,7 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, 
         scan_log.debug("Карточка обработана id=%s domain=%s status=%s", sid, platform, state)
     scan_log.info("Площадка проверена id=%s domain=%s examined=%s listing_errors=%s feed_errors=%s elapsed_ms=%d",
                   sid, platform, count, errors, len(feed_errors), (time.monotonic()-started)*1000)
-    source = "Rest-App · " if provider_scope is not None else ""
+    source = "Браузер · " if use_browser else "Rest-App · " if provider_scope is not None else ""
     limit = ", достигнут лимит страниц, выдача неполная" if truncated else ""
     rechecks = f", недоступно для повторной проверки {unavailable_rechecks}" if unavailable_rechecks else ""
     return f"{source}проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}{limit}{rechecks}"
@@ -829,7 +844,9 @@ def worker(key, progress=None):
                 db = connect()
                 cooldowns = {key[9:]:json.loads(value) for key,value in
                              db.execute("select key,value from config where key like 'cooldown:%'")
-                             if key[9:] in PLATFORMS or key[9:] in {"rest-app:" + platform for platform in rest_app.FEEDS}}
+                             if key[9:] in PLATFORMS
+                             or key[9:] in {"rest-app:" + platform for platform in rest_app.FEEDS}
+                             or key[9:] in {"browser:" + platform for platform in browser_reader.ORIGINS}}
                 last_write = 0
             worker_cycle(db, key, cooldowns, checkpoint)
             checkpoint(force=True)
@@ -1133,7 +1150,40 @@ def setup_laximo():
     print("Доступ Laximo.Search сохранён в базе.")
 
 
+def test_browser_command(args):
+    import argparse
+    parser = argparse.ArgumentParser(description="Проверка чтения открытой выдачи через браузер.")
+    parser.add_argument("--test-browser", metavar="URL", required=True)
+    parser.add_argument("--limit", type=int, choices=range(1, 11), default=5)
+    options = parser.parse_args(args)
+    url = options.test_browser
+    try:
+        feed = fetch_browser(url)
+        domain = site(url)
+        if re.search(SITES[domain], urlsplit(feed.url).path):
+            cards = [feed]
+        else:
+            candidates = links(feed, feed.url)[:options.limit]
+            if not candidates:
+                raise ValueError("В отрисованной выдаче не найдено ссылок на карточки.")
+            cards = []
+            for link in candidates:
+                time.sleep(3)
+                cards.append(fetch_browser(link))
+        prices = sum(bool(listing_price(page)) for page in cards)
+        descriptions = sum(bool(seller_description(page)) for page in cards)
+        photos = sum(bool(listing_photos(page)) for page in cards)
+        print(f"{domain}: карточек {len(cards)}, с ценой {prices}, с описанием {descriptions}, с фото {photos}.")
+        return int(not prices or not descriptions)
+    except (OSError, ValueError) as exc:
+        print(f"Проверка остановлена: {exc}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--test-browser":
+        raise SystemExit(test_browser_command(sys.argv[1:]))
+
     if sys.argv[1:] == ["--setup-laximo"]:
         setup_laximo()
         raise SystemExit(0)
