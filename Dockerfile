@@ -1,9 +1,10 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY radar.py repairs.py dashboard.py dashboard.html radar.css radar.js filters.py car_catalog.json city_catalog.json.gz vehicle_generations.json.gz garage.webp ./
+COPY radar.py maintenance.py repairs.py dashboard.py dashboard.html radar.css radar.js filters.py car_catalog.json city_catalog.json.gz vehicle_generations.json.gz garage.webp ./
 RUN useradd --uid 10001 --no-create-home radar && mkdir /data && chown radar:radar /data
 USER radar
 ENV RADAR_DATA=/data RADAR_WEB_HOST=0.0.0.0 PYTHONUNBUFFERED=1
 VOLUME ["/data"]
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=8s --start-period=60s --retries=3 CMD ["python","/app/maintenance.py","health"]
 CMD ["python","/app/radar.py"]

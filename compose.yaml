@@ -8,8 +8,9 @@ services:
     pids_limit: 96
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
     ports:
-      - "${RADAR_BIND:-127.0.0.1}:8787:8787"
+      - "127.0.0.1:8787:8787"
     environment:
+      RADAR_WATCHDOG: "1"
       RADAR_LOG_LEVEL: "${RADAR_LOG_LEVEL:-INFO}"
       RADAR_WEB_URL: "${RADAR_WEB_URL:-http://127.0.0.1:8787}"
       RADAR_BRAVE_KEY: "${RADAR_BRAVE_KEY:-}"
@@ -19,6 +20,6 @@ services:
         max-size: "5m"
         max-file: "3"
     volumes:
-      - radar_data:/data
+      - ${RADAR_DATA_MOUNT:-radar_data}:/data
 volumes:
   radar_data:

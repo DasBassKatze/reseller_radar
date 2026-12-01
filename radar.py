@@ -6,6 +6,7 @@ import ipaddress
 import socket
 from urllib.parse import quote
 from repairs import estimate
+from maintenance import HEARTBEAT_MAX_AGE
 from filters import PLATFORMS, distance, listing_city_point, listing_entities, listing_photos, listing_point, listing_year, select_car, searches, vehicle_title
 import json
 import logging
@@ -467,6 +468,7 @@ def initialize(db):
         create table if not exists ticket(digest text primary key,kind,uid,expires);
         create table if not exists quote(uid,brand,model,gen,part,price,source,created,unique(uid,brand,model,gen,part,source));
         create table if not exists prices(key primary key,ts,payload);
+        create table if not exists alerts(id integer primary key,message text not null);
         """)
         db.execute("insert or ignore into member select value from config where key='owner'")
         db.execute("update sub set uid=(select value from config where key='owner') where uid='' and exists(select 1 from config where key='owner')")
@@ -539,7 +541,7 @@ def retry_time(headers, now):
     return now + 30 * 60
 
 
-def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
+def scan(db, row, key, search_pages, revision=None, *, cooldowns=None, checkpoint=None):
     vehicle=db.execute("select uid,brand,model,gen,rules,lat,lon,radius,revision,source_urls,ranges from sub where id=?",(row[0],)).fetchone()
     if not vehicle or (revision is not None and revision!=vehicle[8]):
         return "Подборка изменилась"
@@ -554,10 +556,15 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
         name = PLATFORMS[platform][0]
         retry_at, code = cooldowns.get(platform, (0, None))
         if retry_at <= time.time():
+            previously_blocked = platform in cooldowns
             try:
-                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url)
+                status = scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, checkpoint=checkpoint)
                 statuses.append(status if len(sources) == 1 else f"{name} — {status}")
                 successful = True
+                if previously_blocked:
+                    with db:
+                        db.execute("delete from config where key=?", ("cooldown:"+platform,))
+                    del cooldowns[platform]
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 scan_log.warning("Ошибка площадки id=%s domain=%s %s", row[0], platform, failure_context(exc))
@@ -566,6 +573,13 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
                     statuses.append(f"{name} — {str(exc)[:160]}")
                     continue
                 retry_at = retry_time(getattr(exc, "headers", None), time.time())
+                reason = "страница проверки доступа" if code == "challenge" else f"HTTP {code}"
+                with db:
+                    db.execute("insert or replace into config values(?,?)",
+                               ("cooldown:"+platform,json.dumps([retry_at,code])))
+                    if not previously_blocked:
+                        db.execute("insert into alerts(message) values(?)",
+                                   (f"{name}: {reason}. Опрос приостановлен до {datetime.fromtimestamp(retry_at, timezone.utc):%d.%m %H:%M UTC}.",))
                 cooldowns[platform] = (retry_at, code)
         retry_label = datetime.fromtimestamp(retry_at, timezone.utc).strftime("%d.%m %H:%M UTC")
         reason = "страница проверки доступа" if code == "challenge" else f"HTTP {code}"
@@ -576,7 +590,7 @@ def scan(db, row, key, search_pages, revision=None, *, cooldowns=None):
     return summary
 
 
-def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
+def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url, *, checkpoint=None):
     sid = row[0]
     ranges = json.loads(vehicle[10]) if vehicle[10] is not None else None
     started=time.monotonic()
@@ -585,6 +599,8 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     pages=[]
     feed_errors=[]
     for feed in searches(url,rules,platform):
+        if checkpoint:
+            checkpoint()
         try:
             if site(feed) in ("youla.ru","farpost.ru") and re.search(SITES[site(feed)],urlsplit(feed).path):
                 pages.append([feed])
@@ -608,6 +624,8 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     old_links = sorted((link for link in urls if link in checked), key=checked.get)[:15]
     count = errors = missing_geo = 0
     for link in list(dict.fromkeys(queued + new_links + old_links))[:30]:
+        if checkpoint:
+            checkpoint()
         time.sleep(3)
         try:
             page=fetch(link)
@@ -660,28 +678,75 @@ def scan_platform(db, row, key, search_pages, vehicle, rules, platform, url):
     return f"проверено карточек {count}, ошибок выдачи {len(feed_errors)}, ошибок карточек {errors}, без координат {missing_geo}, в выдаче {len(urls)}"
 
 
-def worker(key):
-    db = connect()
-    cooldowns = {}
-    while True:
-        now=time.time()
-        batch=db.execute("select id,mode,name,url,cap,target,costs,minimum,minutes,revision,failures from sub where active=1 and due<=? order by due",(now,)).fetchall()
-        search_pages={}
-        for entry in batch:
-            row,minutes,revision,old_failures=entry[:8],*entry[8:]
-            failures=0
-            scan_log.info("Начат опрос подборки id=%s", row[0])
-            try:
-                status=scan(db,row,key,search_pages,revision,cooldowns=cooldowns)
-            except Exception as exc:
-                failures=old_failures+1
-                scan_log.warning("Опрос не завершён id=%s attempt=%s %s", row[0], failures, failure_context(exc))
-                status=str(exc)[:1000]
-            delay=max(minutes*60,min(3600,300*2**min(failures,4)))
-            scan_log.debug("Следующий опрос id=%s delay_s=%s", row[0], delay)
+def worker_cycle(db, key, cooldowns, checkpoint):
+    now = time.time()
+    batch = db.execute("""select id,mode,name,url,cap,target,costs,minimum,minutes,revision,failures
+                          from sub where active=1 and due<=? order by due""",(now,)).fetchall()
+    search_pages = {}
+    for entry in batch:
+        row, (minutes, revision, old_failures) = entry[:8], entry[8:]
+        checkpoint()
+        failures = 0
+        scan_log.info("Начат опрос подборки id=%s", row[0])
+        try:
+            status = scan(db,row,key,search_pages,revision,cooldowns=cooldowns,checkpoint=checkpoint)
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            failures = old_failures + 1
+            scan_log.warning("Опрос не завершён id=%s attempt=%s %s", row[0], failures, failure_context(exc))
+            status = str(exc)[:1000]
+        delay = max(minutes*60, min(3600,300*2**min(failures,4)))
+        scan_log.debug("Следующий опрос id=%s delay_s=%s", row[0], delay)
+        with db:
+            updated = db.execute("update sub set status=?,failures=?,due=? where id=? and active=1 and revision=?",
+                                 (time.strftime("%H:%M")+" "+status,failures,time.time()+delay,row[0],revision))
+            if updated.rowcount and failures == 3:
+                db.execute("insert into alerts(message) values(?)",
+                           (f"Подборка №{row[0]} «{row[2][:100]}» завершилась ошибкой три раза подряд. Проверь статус в кабинете.",))
+
+
+def worker(key, progress=None):
+    db = None
+    last_write = 0
+
+    def checkpoint(force=False):
+        nonlocal last_write
+        now = time.monotonic()
+        if force or now - last_write >= 30:
             with db:
-                db.execute("update sub set status=?,failures=?,due=? where id=? and active=1 and revision=?",(time.strftime("%H:%M")+" "+status,failures,time.time()+delay,row[0],revision))
-        time.sleep(3)
+                db.execute("insert or replace into config values('heartbeat',?)", (time.time(),))
+            last_write = now
+            if progress is not None:
+                progress[0] = now
+
+    while True:
+        try:
+            if db is None:
+                db = connect()
+                cooldowns = {key[9:]:json.loads(value) for key,value in
+                             db.execute("select key,value from config where key like 'cooldown:%'")
+                             if key[9:] in PLATFORMS}
+                last_write = 0
+            worker_cycle(db, key, cooldowns, checkpoint)
+            checkpoint(force=True)
+        except Exception:
+            scan_log.exception("Ошибка цикла воркера, повтор через 30 секунд")
+            if db is not None:
+                db.close()
+                db = None
+            time.sleep(30)
+        else:
+            time.sleep(3)
+
+
+def watchdog(thread, progress):
+    while True:
+        if not thread.is_alive() or time.monotonic() - progress[0] > HEARTBEAT_MAX_AGE:
+            service_log.critical("Воркер не обновляет heartbeat. Завершаем процесс для перезапуска.")
+            logging.shutdown()
+            os._exit(1)
+        time.sleep(15)
 
 
 def subscription_menu(db, uid, page=0):
@@ -732,7 +797,13 @@ def run(cfg):
     from dashboard import start_web
     service_log.info("ResellerRadar запущен level=%s", logging.getLevelName(logging.getLogger().level))
     start_web(cfg,connect,site,issue,redeem,digest)
-    threading.Thread(target=worker,args=(cfg.get("brave_key",""),),daemon=True).start()
+    with db:
+        db.execute("delete from config where key='heartbeat'")
+    progress = [time.monotonic()]
+    scan_thread = threading.Thread(target=worker,args=(cfg.get("brave_key",""),progress),daemon=True)
+    scan_thread.start()
+    if os.getenv("RADAR_WATCHDOG") == "1":
+        threading.Thread(target=watchdog,args=(scan_thread,progress),daemon=True).start()
     def api(method, **params):
         req=Request(f"https://api.telegram.org/bot{cfg['token']}/{method}", data=urlencode(params).encode())
         started = time.monotonic()
@@ -804,7 +875,16 @@ def run(cfg):
                     api("sendMessage",chat_id=cid,text=title,reply_markup=json.dumps({"inline_keyboard":buttons}))
                 if reply:
                     send(cid,reply)
-            if setting("owner"):
+            if owner := setting("owner"):
+                alerts = db.execute("select id,message from alerts order by id limit 5").fetchall()
+                for alert_id, message in alerts:
+                    try:
+                        send(owner, "ResellerRadar · сбой опроса\n"+message)
+                    except (OSError,ValueError,KeyError) as exc:
+                        telegram_log.warning("Алерт %s ожидает доставки: %s",alert_id,failure_context(exc))
+                        break
+                    with db:
+                        db.execute("delete from alerts where id=?",(alert_id,))
                 pending=db.execute("""select item.rowid,card,item.url,sub.uid,state,vin,price,price_notice,checked
                     from item join sub on sub.id=sid join member on member.uid=sub.uid
                     where state in ('ok','review') and sent=0 and active=1 and retry<=?
